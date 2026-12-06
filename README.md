@@ -60,8 +60,10 @@ Environment variables:
 | `DATA_DIR` | Writable persistent queue and job directory |
 | `SECRETS_DIR` | Read-only site cookie directory |
 | `ALLOWED_USER_IDS` | Optional comma-separated allowlist; empty permits public downloads for everyone |
+| `MAX_CONCURRENT_JOBS` | Concurrent download workers (default `3`, range `1–6`) |
+| `PREVIEW_ALLOW_HEVC` | Set `1` (default) to stream-copy 8-bit `yuv420p` SDR HEVC (`hvc1`) without CPU re-encoding; set `0` to force H.264 transcode |
 
-Only the owner can use the imported Chrome cookies. Other users always download anonymously. Instagram owner requests use the authenticated session immediately; other sites first try anonymously, then use the owner's site-specific cookies if needed.
+Only the owner can use the imported Chrome cookies. Other users always download anonymously. Public Instagram, X/Twitter, Threads, and TikTok photo posts use fast zero-cookie native extractors first; other sites use in-process `yt-dlp` (with a per-cookie-file circuit breaker that skips expired cookies automatically and recovers as soon as a fresh file is uploaded) and `gallery-dl` fallback.
 
 ## Cookie refresh
 
@@ -91,12 +93,12 @@ For extractor updates, update yt-dlp/gallery-dl in a checkout, run tests and rea
 
 ## Boundaries and resource limits
 
-- One active download per VPS; up to 5 queued links per user, 30 globally, 30 links/user/hour.
-- Maximum delivered file/ZIP: 1.95 GB, below Telegram local API's 2 GB limit.
-- Up to 20 files in an Instagram post. Full profiles, live streams, and entire YouTube playlists are intentionally not bulk-downloaded.
-- Six GB free-disk reserve before new work; periodic per-process disk guard and bounded execution time. With one worker, normal temporary usage is at most about 4 GB for a maximum-size original plus a preview/ZIP (a write burst can briefly exceed a polling guard). Files are not kept as a permanent archive.
-- Requests pass through a public-address-only proxy that resolves, validates, and pins destination IPs; private addresses and non-web ports are blocked, including redirect targets.
-- FFmpeg only probes local media through an allowlist of demuxers/protocols. It respects rotation and sample aspect ratio, outputs square pixels when needed, and puts MP4 metadata before media for streaming.
+- Up to 3 concurrent downloads per VPS (`MAX_CONCURRENT_JOBS`); up to 8 queued links per user, 40 globally, 60 links/user/hour; in-flight deduplication coalesces identical URLs and cache hits replay on a separate fast lane.
+- Maximum delivered file/ZIP: 1.95 GB, below Telegram local API's 2 GB limit, with a shared collective byte budget across concurrent carousel slides.
+- Up to 20 files per post. Full profiles, live streams, and entire YouTube playlists are intentionally not bulk-downloaded.
+- Six GB free-disk reserve before new work; per-process disk guards and a process-wide concurrency cap of 2 on `libx264` transcodes keep memory within systemd's `MemoryMax=1500M`. Files are not kept as a permanent archive.
+- All HTTP/1.1 (`aiohttp` with `SafeResolver` and `DummyCookieJar`), HTTP/2 (`curl_cffi` with `trust_env=False` and `discard_cookies=True`), `yt-dlp`, and `gallery-dl` traffic enforces a strict public-address-only boundary (ports 80 and 443 only; loopback, private, link-local, multicast, and reserved/NAT64 ranges are blocked, including on every redirect hop). Cross-origin redirects strip `Cookie` and `Authorization` headers.
+- A pure-Python ISO-BMFF prober (`mp4fast.py`) validates MP4 layout, codecs, bit depth, rotation, pixel aspect ratio, and SDR color transfer in ~0.1 ms to allow zero-copy delivery when the source is already streamable. FFmpeg always runs with `-protocol_whitelist file,pipe -format_whitelist SAFE_FORMATS`, respects rotation and sample aspect ratio, and writes `+faststart`.
 - Originals are never transcoded. Preview conversion is separate.
 - Temporary downloads are deleted after success/failure/cancel, including terminal paths where notification delivery fails. A janitor runs at startup and every five minutes: it deletes terminal job artifacts and hour-old orphan folders, preserves active/resumable work, and expires abandoned jobs after 24 hours. SQLite WAL is checkpointed. Queue history is retained for 24 hours; processed incoming message bodies are discarded.
 - Shared VPS services are untouched. Worker/API have CPU and memory limits.

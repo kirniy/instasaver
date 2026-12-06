@@ -9,6 +9,8 @@ class Store:
         self.db.row_factory=sqlite3.Row
         self.db.executescript('''
 PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY,body TEXT NOT NULL,done INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,update_id INTEGER,chat INTEGER,user INTEGER,message INTEGER,url TEXT,mode TEXT,state TEXT DEFAULT 'queued',status_message INTEGER,created REAL,UNIQUE(update_id,url));

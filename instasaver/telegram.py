@@ -1,14 +1,15 @@
 import asyncio
-import json
 import logging
 import random
 import aiohttp
 
 log = logging.getLogger(__name__)
 
+_UPLOAD_METHODS = ('sendVideo', 'sendDocument', 'sendPhoto', 'sendAudio', 'sendMediaGroup')
+
 
 def rich_html(text):
-    return ''.join('<p>' + block.replace('\n','<br>') + '</p>' for block in text.split('\n\n'))
+    return ''.join('<p>' + block.replace('\n', '<br>') + '</p>' for block in text.split('\n\n'))
 
 
 class TelegramError(Exception):
@@ -20,7 +21,11 @@ class TelegramError(Exception):
 class Telegram:
     def __init__(self, token, base):
         self.url = base.rstrip('/') + '/bot' + token + '/'
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1800, connect=20))
+        connector = aiohttp.TCPConnector(limit=32, keepalive_timeout=60)
+        self.session = aiohttp.ClientSession(
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=1800, connect=20),
+        )
         self.rich = True
         self.drafts = True
 
@@ -30,7 +35,11 @@ class Telegram:
     async def call(self, method, **params):
         for attempt in range(5):
             try:
-                async with self.session.post(self.url + method, json=params, timeout=aiohttp.ClientTimeout(total=1800 if method in ('sendVideo','sendDocument','sendPhoto') else 75,connect=20)) as r:
+                timeout = aiohttp.ClientTimeout(
+                    total=1800 if method in _UPLOAD_METHODS else 75,
+                    connect=20,
+                )
+                async with self.session.post(self.url + method, json=params, timeout=timeout) as r:
                     data = await r.json(content_type=None)
                 if data.get('ok'):
                     return data['result']
@@ -67,13 +76,13 @@ class Telegram:
         return await self.call('sendMessage', chat_id=chat, text=text, parse_mode='HTML', **params)
 
     async def reaction(self, chat, message, emoji):
-        await self.quiet('setMessageReaction', chat_id=chat, message_id=message, reaction=[{'type':'emoji','emoji':emoji}])
+        await self.quiet('setMessageReaction', chat_id=chat, message_id=message, reaction=[{'type': 'emoji', 'emoji': emoji}])
 
     async def draft(self, chat, job, text):
         if not self.drafts:
             return
         try:
-            await self.call('sendRichMessageDraft', chat_id=chat, draft_id=job, rich_message={'html':rich_html(text)}, can_stop=True)
+            await self.call('sendRichMessageDraft', chat_id=chat, draft_id=job, rich_message={'html': rich_html(text)}, can_stop=True)
         except TelegramError as e:
             if e.code in (400, 404):
                 self.drafts = False

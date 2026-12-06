@@ -9,52 +9,105 @@ import shutil
 import signal
 import time
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qsl, urlencode
-from .telegram import Telegram, TelegramError, rich_html
-from .store import Store
-from .cleanup import cleanup_jobs
-from .media import (fetch_media, playback, cookie_path, DownloadError, MAX_BYTES, instagram_caption,
-    post_info, nice_name, rename_files, extract_audio)
-from .net import start_proxy, validate_url
+from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
-log=logging.getLogger('instasaver')
-MODES={'video':'Видео','document':'Оригинал','zip':'ZIP','audio':'Звук'}
-WELCOME=('<b>Instasaver</b>\n\nПришлите ссылку, а я пришлю сам файл. Без подписей и мусора, чтобы его было удобно пересылать.\n\n'
-    'Instagram · TikTok · YouTube · X · VK · Pinterest · и ещё сотни сайтов\n\n'
+from .cleanup import cleanup_jobs
+from .media import (
+    MAX_BYTES,
+    DownloadError,
+    FetchResult,
+    cookie_path,
+    extract_audio,
+    fetch_media_turbo,
+    instagram_caption,
+    nice_name,
+    playback,
+    post_info,
+    rename_files,
+    shutdown_executors,
+)
+from .net import HttpPool, start_proxy, validate_url
+from .store import Store
+from .telegram import Telegram, TelegramError, rich_html
+
+log = logging.getLogger('instasaver')
+MODES = {'video': 'Видео', 'document': 'Оригинал', 'zip': 'ZIP', 'audio': 'Звук'}
+WELCOME = (
+    '<b>Instasaver</b>\n\n'
+    'Пришлите ссылку, а я пришлю сам файл. Без подписей и мусора, чтобы его было удобно пересылать.\n\n'
+    'Instagram / TikTok / YouTube / X / Threads / Pinterest / Reddit / VK и ещё сотни сайтов\n\n'
     '<b>Что приходит</b>\n'
     'Чистое видео или фото, альбомом, если в посте карусель.\n'
     'Оригинал файла, названный по автору и посту.\n'
     'Отдельная карточка: автор, подпись, лайки, кнопка «Звук».\n\n'
     'Повторная ссылка приходит мгновенно.\n\n'
     '<b>Формат по умолчанию</b>: /settings\n'
-    '<b>Видео</b> смотреть в чате, <b>Оригинал</b> файлом, <b>ZIP</b> архивом, <b>Звук</b> mp3.')
-SEND={'video':('sendVideo','video'),'document':('sendDocument','document'),'photo':('sendPhoto','photo'),'audio':('sendAudio','audio')}
-IMAGES=('.jpg','.jpeg','.png','.webp','.gif','.heic')
-TRACKING=('utm_','igsh','igshid','vrfl','si','s','t','feature','fbclid','ref','ref_src','ref_url','share','_r','is_from_webapp','sender_device','pp')
+    '<b>Видео</b> смотреть в чате, <b>Оригинал</b> файлом, <b>ZIP</b> архивом, <b>Звук</b> mp3.'
+)
+SEND = {
+    'video': ('sendVideo', 'video'),
+    'document': ('sendDocument', 'document'),
+    'photo': ('sendPhoto', 'photo'),
+    'audio': ('sendAudio', 'audio'),
+}
+IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic')
+TRACKING_PREFIXES = ('utm_',)
+TRACKING_EXACT = {
+    'igsh', 'igshid', 'vrfl', 'si', 's', 't', 'feature', 'fbclid', 'ref',
+    'ref_src', 'ref_url', 'share', '_r', 'is_from_webapp', 'sender_device', 'pp',
+    'bqrl', 'jplx', 'dmpr', 'hvrq', 'a', 'img_index',
+}
 
 
-def url_key(url):
-    """Stable cache key: same post, different share links."""
-    u=urlsplit(url)
-    host=(u.hostname or '').lower().removeprefix('www.').removeprefix('m.')
-    if host in ('instagram.com','x.com','twitter.com','tiktok.com','vm.tiktok.com','threads.net','pinterest.com'):
-        query=''
+@dataclass
+class _JobCtx:
+    partial: bool = False
+    delivery: list = field(default_factory=list)
+
+
+def url_key(url: str) -> str:
+    """Stable canonical cache key: same post across different share/mirror links."""
+    u = urlsplit(url)
+    host = (u.hostname or '').lower().removeprefix('www.').removeprefix('m.').removeprefix('mobile.')
+    host = {
+        'twitter.com': 'x.com',
+        'fxtwitter.com': 'x.com',
+        'vxtwitter.com': 'x.com',
+        'fixupx.com': 'x.com',
+        'fixvx.com': 'x.com',
+        'ddinstagram.com': 'instagram.com',
+        'kkinstagram.com': 'instagram.com',
+        'instagr.am': 'instagram.com',
+        'threads.net': 'threads.com',
+        'youtu.be': 'youtube.com/watch',
+    }.get(host, host)
+    if host in ('instagram.com', 'x.com', 'tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com', 'threads.com', 'pinterest.com'):
+        query = ''
     else:
-        query=urlencode(sorted((k,v) for k,v in parse_qsl(u.query) if not k.lower().startswith(TRACKING)))
-    host={'twitter.com':'x.com','youtu.be':'youtube.com/watch'}.get(host,host)
-    path=u.path.rstrip('/')
-    if host=='youtube.com/watch':
-        path,query='', 'v='+u.path.strip('/')
-    path=re.sub(r'^/(?:[\w.]+/)?reels?/','/reel/',path) if 'instagram' in host else path
-    return host+path+('?'+query if query else '')
+        query = urlencode(sorted(
+            (k, v) for k, v in parse_qsl(u.query)
+            if k.lower() not in TRACKING_EXACT and not k.lower().startswith(TRACKING_PREFIXES)
+        ))
+    path = u.path.rstrip('/')
+    if host == 'youtube.com/watch':
+        path, query = '', 'v=' + u.path.strip('/')
+    elif host == 'youtube.com' and path.startswith('/shorts/'):
+        vid = path.split('/')[2] if len(path.split('/')) > 2 else ''
+        if vid:
+            host, path, query = 'youtube.com/watch', '', 'v=' + vid
+    if host == 'instagram.com':
+        path = re.sub(r'^/(?:[\w.]+/)?(?:p|reels?)/', '/reel/', path)
+    return host + path + ('?' + query if query else '')
 
 
 def file_ids(result):
-    for field in ('video','audio','document','animation'):
-        if isinstance(result.get(field),dict):
-            return [result[field]['file_id']]
-    if isinstance(result.get('photo'),list) and result['photo']:
+    for field_name in ('video', 'audio', 'document', 'animation'):
+        if isinstance(result.get(field_name), dict):
+            return [result[field_name]['file_id']]
+    if isinstance(result.get('photo'), list) and result['photo']:
         return [result['photo'][-1]['file_id']]
     return []
 
@@ -62,504 +115,787 @@ def file_ids(result):
 def short(n):
     if n is None:
         return None
-    for limit,suffix in ((1e9,' млрд'),(1e6,' млн'),(1e3,' тыс')):
-        if n>=limit:
-            v=n/limit
-            return (f'{v:.1f}'.rstrip('0').rstrip('.') if v<100 else f'{v:.0f}').replace('.',',')+suffix
+    for limit, suffix in ((1e9, ' млрд'), (1e6, ' млн'), (1e3, ' тыс')):
+        if n >= limit:
+            v = n / limit
+            return (f'{v:.1f}'.rstrip('0').rstrip('.') if v < 100 else f'{v:.0f}').replace('.', ',') + suffix
     return str(n)
 
 
 def clock(seconds):
-    h,rest=divmod(int(seconds),3600);m,sec=divmod(rest,60)
+    h, rest = divmod(int(seconds), 3600)
+    m, sec = divmod(rest, 60)
     return f'{h}:{m:02}:{sec:02}' if h else f'{m}:{sec:02}'
 
 
-def card_parts(info,caption,url,limit=3500):
+def card_parts(info, caption, url, limit=3500):
     """Separate post card: who, what, numbers. Long captions continue in follow-ups."""
-    e=html.escape
-    who=e(info['creator'] or 'Источник')
+    e = html.escape
+    who = e(info['creator'] or 'Источник')
     if info['profile']:
-        who=f'<a href="{e(info["profile"],quote=True)}">{who}</a>'
-    head=f'<b>{who}</b>'+(f' · {e(info["name"])}' if info['name'] else '')
-    lines=[head]
-    social=info['site'] in ('instagram','tiktok','twitter')
+        who = f'<a href="{e(info["profile"], quote=True)}">{who}</a>'
+    head = f'<b>{who}</b>' + (f' · {e(info["name"])}' if info['name'] else '')
+    lines = [head]
+    social = info['site'] in ('instagram', 'tiktok', 'twitter', 'threads')
     if info['title'] and not (social and caption):
         lines.append(f'<b>{e(info["title"])}</b>')
-    stats=[x for x in (
+    stats = [x for x in (
         info['views'] is not None and f'👁 {short(info["views"])}',
         info['likes'] is not None and f'❤️ {short(info["likes"])}',
         info['comments'] is not None and f'💬 {short(info["comments"])}',
         info['duration'] and f'⏱ {clock(info["duration"])}',
-        info['date'] and f'📅 {info["date"]}') if x]
-    tail='\n\n'+' · '.join(stats) if stats else ''
-    caption=(caption or '').strip()
-    chunks=[caption[i:i+limit] for i in range(0,len(caption),limit)] if caption else []
-    first='\n'.join(lines)
+        info['date'] and f'📅 {info["date"]}',
+    ) if x]
+    tail = '\n\n' + ' · '.join(stats) if stats else ''
+    caption = (caption or '').strip()
+    chunks = [caption[i:i + limit] for i in range(0, len(caption), limit)] if caption else []
+    first = '\n'.join(lines)
     if chunks:
-        first+=f'\n\n<blockquote expandable>{e(chunks[0])}</blockquote>'
-    parts=[first+tail]
-    parts+=[f'<blockquote expandable>{e(c)}</blockquote>' for c in chunks[1:]]
+        first += f'\n\n<blockquote expandable>{e(chunks[0])}</blockquote>'
+    parts = [first + tail]
+    parts += [f'<blockquote expandable>{e(c)}</blockquote>' for c in chunks[1:]]
     return parts
 
 
-def card_buttons(job,info):
-    row=[{'text':'Открыть пост','url':job['url']}]
-    if job['mode']!='audio':
-        row.append({'text':'Звук mp3','callback_data':f'audio:{job["id"]}','style':'primary'})
-    return {'inline_keyboard':[row]}
+def card_buttons(job, info):
+    row = [{'text': 'Открыть пост', 'url': job['url']}]
+    if job['mode'] != 'audio':
+        row.append({'text': 'Звук mp3', 'callback_data': f'audio:{job["id"]}', 'style': 'primary'})
+    return {'inline_keyboard': [row]}
 
 
-def caption_text(info,caption,url):
-    head=' · '.join(x for x in (info['creator'],info['name'],info['date']) if x)
-    return (head+'\n\n' if head else '')+caption+'\n\n'+url+'\n'
+def caption_text(info, caption, url):
+    head = ' · '.join(x for x in (info['creator'], info['name'], info['date']) if x)
+    return (head + '\n\n' if head else '') + caption + '\n\n' + url + '\n'
 
 
 def links(message):
-    text=message.get('text') or message.get('caption') or ''
-    urls=re.findall(r'https?://[^\s<>]+',text)
-    for e in message.get('entities',[])+message.get('caption_entities',[]):
-        if e['type']=='text_link':
+    text = message.get('text') or message.get('caption') or ''
+    urls = re.findall(r'https?://[^\s<>]+', text)
+    for e in message.get('entities', []) + message.get('caption_entities', []):
+        if e['type'] == 'text_link':
             urls.append(e['url'])
     return list(dict.fromkeys(x.rstrip('.,;!?)]»') for x in urls))
 
 
 def buttons(job=None):
-    return {'inline_keyboard':[[{'text':'Отменить','callback_data':f'cancel:{job}','style':'danger'}]]} if job else {
-        'inline_keyboard':[[{'text':name,'callback_data':'mode:'+mode,'style':'primary'} for mode,name in MODES.items()]]}
+    return {'inline_keyboard': [[{'text': 'Отменить', 'callback_data': f'cancel:{job}', 'style': 'danger'}]]} if job else {
+        'inline_keyboard': [[{'text': name, 'callback_data': 'mode:' + mode, 'style': 'primary'} for mode, name in MODES.items()]]
+    }
 
 
 class App:
     def __init__(self):
-        self.root=Path(os.getenv('DATA_DIR','data')).resolve();self.root.mkdir(parents=True,exist_ok=True)
-        self.secrets=os.getenv('SECRETS_DIR','secrets')
-        self.owner=int(os.environ['OWNER_ID'])
-        self.allowed={int(x) for x in os.getenv('ALLOWED_USER_IDS','').split(',') if x.strip()}
-        self.store=Store(self.root/'state.sqlite3')
-        self.tg=Telegram(os.environ['BOT_TOKEN'],os.getenv('BOT_API_URL','http://127.0.0.1:8081'))
-        self.active={}
-        self.stop=asyncio.Event()
-        self.last_progress={}
-        self.progress_text={}
-        self.last_error={}
-        self.partial=False
-        self.delivery=[]
+        self.root = Path(os.getenv('DATA_DIR', 'data')).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.secrets = os.getenv('SECRETS_DIR', 'secrets')
+        self.owner = int(os.environ['OWNER_ID'])
+        self.allowed = {int(x) for x in os.getenv('ALLOWED_USER_IDS', '').split(',') if x.strip()}
+        self.max_workers = max(1, min(6, int(os.getenv('MAX_CONCURRENT_JOBS', '3'))))
+        self.store = Store(self.root / 'state.sqlite3')
+        self.tg = Telegram(os.environ['BOT_TOKEN'], os.getenv('BOT_API_URL', 'http://127.0.0.1:8081'))
+        self.proxy_server = None
+        self.proxy = ''
+        self.pool: Optional[HttpPool] = None
+        self.active: dict[int, asyncio.Task] = {}
+        self.cancel_events: dict[int, asyncio.Event] = {}
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._prep_sem = asyncio.Semaphore(2)
+        self.stop = asyncio.Event()
+        self._inbox_event = asyncio.Event()
+        self._queue_event = asyncio.Event()
+        self._inflight: dict[tuple[str, str], asyncio.Event] = {}
+        self.last_progress: dict[int, float] = {}
+        self.progress_text: dict[int, str] = {}
+        self.last_error: dict[int, str] = {}
+        # Kept for backwards compatibility with any direct unit test access
+        self.partial = False
+        self.delivery: list = []
 
-    async def handle(self,u):
+    def _spawn_bg(self, coro) -> asyncio.Task:
+        t = asyncio.create_task(coro)
+        self._bg_tasks.add(t)
+        t.add_done_callback(self._bg_tasks.discard)
+        return t
+
+    async def handle(self, u):
         if 'callback_query' in u:
-            c=u['callback_query'];user=c['from']['id'];data=c.get('data','')
-            await self.tg.quiet('answerCallbackQuery',callback_query_id=c['id'])
+            c = u['callback_query']
+            user = c['from']['id']
+            data = c.get('data', '')
+            await self.tg.quiet('answerCallbackQuery', callback_query_id=c['id'])
             if self.allowed and user not in self.allowed:
                 return
             if data.startswith('mode:') and data[5:] in MODES:
-                mode=data[5:];self.store.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(user,mode))
-                await self.tg.message(user,f'Готово. Формат: <b>{MODES[mode]}</b>.\nТеперь пришлите ссылку.')
+                mode = data[5:]
+                self.store.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (user, mode))
+                await self.tg.message(user, f'Готово. Формат: <b>{MODES[mode]}</b>.\nТеперь пришлите ссылку.')
             elif data.startswith('cancel:') and data[7:].isdigit():
-                await self.cancel(int(data[7:]),user)
+                await self.cancel(int(data[7:]), user)
             elif data.startswith('audio:') and data[6:].isdigit():
-                await self.audio(int(data[6:]),user,u['update_id'])
+                await self.audio(int(data[6:]), user, u['update_id'])
             return
         if 'stopped_message_generation' in u:
-            s=u['stopped_message_generation'];job=s.get('draft_id');user=s.get('chat',{}).get('id')
+            s = u['stopped_message_generation']
+            job = s.get('draft_id')
+            user = s.get('chat', {}).get('id')
             if job and user:
-                await self.cancel(job,user)
+                await self.cancel(job, user)
             return
-        m=u.get('message')
-        if not m or m.get('from',{}).get('is_bot'):
+        m = u.get('message')
+        if not m or m.get('from', {}).get('is_bot'):
             return
-        user=m['from']['id'];chat=m['chat']['id']
-        if m['chat']['type']!='private':
+        user = m['from']['id']
+        chat = m['chat']['id']
+        if m['chat']['type'] != 'private':
             return
         if self.allowed and user not in self.allowed:
-            await self.tg.message(chat,'Этот Instasaver доступен владельцу бота.')
+            await self.tg.message(chat, 'Этот Instasaver доступен владельцу бота.')
             return
-        text=m.get('text','').strip()
-        command=text.split()[0].split('@')[0] if text else ''
-        if command in ('/start','/help'):
-            await self.tg.message(chat,WELCOME)
+        text = m.get('text', '').strip()
+        command = text.split()[0].split('@')[0] if text else ''
+        if command in ('/start', '/help'):
+            await self.tg.message(chat, WELCOME)
             return
-        if command=='/settings':
-            await self.tg.message(chat,f'Формат по умолчанию: <b>{MODES[self.store.mode(user)]}</b>.',reply_markup=buttons())
+        if command == '/settings':
+            await self.tg.message(chat, f'Формат по умолчанию: <b>{MODES[self.store.mode(user)]}</b>.', reply_markup=buttons())
             return
-        if command=='/cancel':
-            jobs=self.store.db.execute("SELECT id FROM jobs WHERE user=? AND state IN ('queued','running')",(user,)).fetchall()
+        if command == '/cancel':
+            jobs = self.store.db.execute("SELECT id FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchall()
             for j in jobs:
-                await self.cancel(j['id'],user)
+                await self.cancel(j['id'], user)
             if not jobs:
-                await self.tg.message(chat,'Сейчас нет активных загрузок.')
+                await self.tg.message(chat, 'Сейчас нет активных загрузок.')
             return
-        if command=='/status':
-            jobs=self.store.db.execute("SELECT id,state FROM jobs WHERE user=? AND state IN ('queued','running')",(user,)).fetchall()
-            await self.tg.message(chat,'\n'.join(f'#{j["id"]} · '+('скачиваю' if j['state']=='running' else 'в очереди') for j in jobs) or 'Всё готово. Пришлите новую ссылку.')
+        if command == '/status':
+            jobs = self.store.db.execute("SELECT id,state FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchall()
+            await self.tg.message(
+                chat,
+                '\n'.join(f'#{j["id"]} - ' + ('скачиваю' if j['state'] == 'running' else 'в очереди') for j in jobs)
+                or 'Всё готово. Пришлите новую ссылку.',
+            )
             return
-        urls=links(m)
+        urls = links(m)
         if not urls:
-            await self.tg.message(chat,'Пришлите <b>ссылку</b> на видео или публикацию. Можно просто переслать сообщение со ссылкой.')
+            await self.tg.message(chat, 'Пришлите <b>ссылку</b> на видео или публикацию. Можно просто переслать сообщение со ссылкой.')
             return
-        if len(urls)>5:
-            await self.tg.message(chat,'Отправьте до пяти ссылок за раз.')
+        if len(urls) > 5:
+            await self.tg.message(chat, 'Отправьте до пяти ссылок за раз.')
             return
-        pending=self.store.db.execute("SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')",(user,)).fetchone()[0]
-        total=self.store.db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]
-        if pending+len(urls)>5 or total+len(urls)>30:
-            await self.tg.message(chat,'Очередь заполнена. Дождитесь текущих загрузок или нажмите /cancel.')
+        pending = self.store.db.execute("SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchone()[0]
+        total = self.store.db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]
+        if pending + len(urls) > 8 or total + len(urls) > 40:
+            await self.tg.message(chat, 'Очередь заполнена. Дождитесь текущих загрузок или нажмите /cancel.')
             return
-        recent=self.store.db.execute('SELECT count(*) FROM jobs WHERE user=? AND created>?',(user,time.time()-3600)).fetchone()[0]
-        if recent>=30:
-            await self.tg.message(chat,'За час уже принято 30 ссылок. Попробуйте позже.')
+        recent = self.store.db.execute('SELECT count(*) FROM jobs WHERE user=? AND created>?', (user, time.time() - 3600)).fetchone()[0]
+        if recent >= 60:
+            await self.tg.message(chat, 'За час уже принято 60 ссылок. Попробуйте позже.')
             return
         for url in urls:
             try:
                 validate_url(url)
             except ValueError as e:
-                await self.tg.message(chat,html.escape(str(e)))
+                await self.tg.message(chat, html.escape(str(e)))
                 continue
-            job=self.store.add(u['update_id'],m,url)
+            job = self.store.add(u['update_id'], m, url)
+            # Cache-hit fast-lane: replay instantly without waiting behind active downloads!
+            # status_message=0 is NOT NULL (so restart recovery can claim it) yet falsy in Python.
+            key = url_key(url)
+            cached_hit = self.store.cached(key, job['mode'], user)
+            if cached_hit and job['state'] == 'queued' and not job['status_message']:
+                self.store.execute("UPDATE jobs SET state='running', status_message=0 WHERE id=?", (job['id'],))
+                ftask = asyncio.create_task(self._fast_replay(job, key, cached_hit))
+                self.active[job['id']] = ftask
+                continue
             if not job['status_message']:
-                status=await self.tg.message(chat,'<b>Ссылка принята</b>\nСейчас скачаю и отправлю сюда.',
-                    reply_parameters={'message_id':m['message_id'],'allow_sending_without_reply':True},reply_markup=buttons(job['id']))
-                self.store.execute('UPDATE jobs SET status_message=? WHERE id=?',(status['message_id'],job['id']))
-                await self.tg.reaction(chat,m['message_id'],'👀')
+                status = await self.tg.message(
+                    chat, '<b>Ссылка принята</b>\nСейчас скачаю и отправлю сюда.',
+                    reply_parameters={'message_id': m['message_id'], 'allow_sending_without_reply': True},
+                    reply_markup=buttons(job['id']),
+                )
+                self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
+                self._spawn_bg(self.tg.reaction(chat, m['message_id'], '👀'))
+            self._queue_event.set()
 
-    async def audio(self,job_id,user,update_id):
-        source=self.store.db.execute('SELECT * FROM jobs WHERE id=? AND user=?',(job_id,user)).fetchone()
+    async def _fast_replay(self, job, key: str, payload: dict) -> None:
+        jid = job['id']
+        t0 = time.monotonic()
+        try:
+            await self.replay(job, payload)
+            await self.finish(job, None, 'done')
+            log.info('Job %s cache fast-lane done in %.2fs', jid, time.monotonic() - t0)
+        except TelegramError as e:
+            if e.code == 400:
+                log.warning('Job %s fast-lane cache replay rejected; queueing fresh download', jid)
+                self.store.forget(key, job['mode'])
+                try:
+                    status = await self.tg.message(
+                        job['chat'], '<b>Ссылка принята</b>\nСейчас скачаю и отправлю сюда.',
+                        reply_parameters={'message_id': job['message'], 'allow_sending_without_reply': True},
+                        reply_markup=buttons(jid),
+                    )
+                    self.store.execute("UPDATE jobs SET state='queued', status_message=? WHERE id=?", (status['message_id'], jid))
+                    self._queue_event.set()
+                except TelegramError as e2:
+                    log.warning('Job %s fast-lane fallback status failed (%s): %s', jid, e2.code, e2)
+                    self.store.execute("UPDATE jobs SET state='failed', error=? WHERE id=?", (str(e2), jid))
+            else:
+                log.warning('Job %s fast-lane failed (%s): %s', jid, e.code, e)
+                self.store.execute("UPDATE jobs SET state='failed', error=? WHERE id=?", (str(e), jid))
+                with contextlib.suppress(TelegramError):
+                    await self.finish(job, html.escape(str(e)), 'failed')
+        except asyncio.CancelledError:
+            state = self.store.db.execute('SELECT state FROM jobs WHERE id=?', (jid,)).fetchone()
+            if state and state[0] == 'cancelled':
+                with contextlib.suppress(TelegramError):
+                    await self.finish(job, 'Загрузка отменена.', 'cancelled')
+            else:
+                self.store.execute("UPDATE jobs SET state='queued' WHERE id=?", (jid,))
+            raise
+        except Exception as e:
+            log.error('Job %s fast-lane unexpected failure: %s', jid, type(e).__name__)
+            self.store.execute("UPDATE jobs SET state='failed', error=? WHERE id=?", (type(e).__name__, jid))
+        finally:
+            self.active.pop(jid, None)
+
+    async def audio(self, job_id, user, update_id):
+        source = self.store.db.execute('SELECT * FROM jobs WHERE id=? AND user=?', (job_id, user)).fetchone()
         if not source:
             return
-        busy=self.store.db.execute("SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')",(user,)).fetchone()[0]
-        if busy>=5:
-            await self.tg.message(source['chat'],'Очередь заполнена. Дождитесь текущих загрузок.')
+        busy = self.store.db.execute("SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchone()[0]
+        if busy >= 8:
+            await self.tg.message(source['chat'], 'Очередь заполнена. Дождитесь текущих загрузок.')
             return
-        m={'chat':{'id':source['chat']},'from':{'id':user},'message_id':source['message']}
-        job=self.store.add(update_id,m,source['url'],'audio')
+        m = {'chat': {'id': source['chat']}, 'from': {'id': user}, 'message_id': source['message']}
+        job = self.store.add(update_id, m, source['url'], 'audio')
         if not job['status_message']:
-            status=await self.tg.message(source['chat'],'<b>Достаю звук</b>\nСейчас пришлю mp3.',
-                reply_parameters={'message_id':source['message'],'allow_sending_without_reply':True},reply_markup=buttons(job['id']))
-            self.store.execute('UPDATE jobs SET status_message=? WHERE id=?',(status['message_id'],job['id']))
+            status = await self.tg.message(
+                source['chat'], '<b>Достаю звук</b>\nСейчас пришлю mp3.',
+                reply_parameters={'message_id': source['message'], 'allow_sending_without_reply': True},
+                reply_markup=buttons(job['id']),
+            )
+            self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
+        self._queue_event.set()
 
-    async def cancel(self,job_id,user):
-        job=self.store.db.execute('SELECT * FROM jobs WHERE id=? AND user=?',(job_id,user)).fetchone()
-        if not job or job['state'] not in ('queued','running'):
+    async def cancel(self, job_id, user):
+        job = self.store.db.execute('SELECT * FROM jobs WHERE id=? AND user=?', (job_id, user)).fetchone()
+        if not job or job['state'] not in ('queued', 'running'):
             return
-        self.store.execute("UPDATE jobs SET state='cancelled' WHERE id=?",(job_id,))
+        self.store.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+        ev = self.cancel_events.get(job_id)
+        if ev is not None:
+            ev.set()
         if job_id in self.active:
             self.active[job_id].cancel()
         else:
-            await self.finish(job,'Загрузка отменена.','cancelled')
+            await self.finish(job, 'Загрузка отменена.', 'cancelled')
 
-    async def progress(self,job,text,force=False):
-        now=time.monotonic();jid=job['id']
-        if not force and now-self.last_progress.get(jid,0)<4:
+    async def progress(self, job, text, force=False):
+        now = time.monotonic()
+        jid = job['id']
+        if not force and now - self.last_progress.get(jid, 0) < 3.5:
             return
-        self.last_progress[jid]=now
-        escaped='<b>'+html.escape(text)+'</b>'
-        self.progress_text[jid]=escaped
+        self.last_progress[jid] = now
+        escaped = '<b>' + html.escape(text) + '</b>'
+        self.progress_text[jid] = escaped
         try:
-            await self.tg.draft(job['chat'],jid,escaped)
-            await self.tg.quiet('editMessageText',chat_id=job['chat'],message_id=job['status_message'],
-                rich_message={'html':rich_html(escaped)},reply_markup=buttons(jid))
+            await self.tg.draft(job['chat'], jid, escaped)
+            if job['status_message']:
+                await self.tg.quiet(
+                    'editMessageText', chat_id=job['chat'], message_id=job['status_message'],
+                    rich_message={'html': rich_html(escaped)}, reply_markup=buttons(jid),
+                )
         except TelegramError:
             pass
 
-    async def finish(self,job,text,state):
-        self.store.execute('UPDATE jobs SET state=? WHERE id=?',(state,job['id']))
+    async def finish(self, job, text, state):
+        self.store.execute('UPDATE jobs SET state=? WHERE id=?', (state, job['id']))
         if text:
-            await self.tg.message(job['chat'],text)
+            await self.tg.message(job['chat'], text)
         if job['status_message']:
-            await self.tg.quiet('deleteMessage',chat_id=job['chat'],message_id=job['status_message'])
-        await self.tg.reaction(job['chat'],job['message'],'👍' if state=='done' else '🤔' if state=='failed' else '👌')
-        self.last_progress.pop(job['id'],None)
-        self.progress_text.pop(job['id'],None)
+            await self.tg.quiet('deleteMessage', chat_id=job['chat'], message_id=job['status_message'])
+        await self.tg.reaction(job['chat'], job['message'], '👍' if state == 'done' else '🤔' if state == 'failed' else '👌')
+        self.last_progress.pop(job['id'], None)
+        self.progress_text.pop(job['id'], None)
 
-    async def send_once(self,job,item,kind,path,**extra):
-        if self.store.db.execute('SELECT 1 FROM sent WHERE job=? AND item=? AND kind=?',(job['id'],item,kind)).fetchone():
-            self.partial=True
-            return
-        method,field=SEND[kind]
-        result=await self.tg.call(method,chat_id=job['chat'],**{field:path.as_uri() if isinstance(path,Path) else path},**extra)
-        file_id=file_ids(result)[0] if file_ids(result) else ''
-        self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)',(job['id'],item,kind,file_id,result['message_id']))
-        if file_id:
-            self.delivery.append([kind,file_id,{k:v for k,v in extra.items() if k in ('width','height','duration','supports_streaming','title','performer')}])
-
-    async def send_album(self,job,index,media):
-        key=f'album:{index}'
-        if self.store.db.execute('SELECT 1 FROM sent WHERE job=? AND item=? AND kind=?',(job['id'],key,'album')).fetchone():
-            self.partial=True
-            return
-        result=await self.tg.call('sendMediaGroup',chat_id=job['chat'],media=media)
-        ids=[file_ids(m)[0] if file_ids(m) else '' for m in result]
-        self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)',(job['id'],key,'album',json.dumps(ids),result[0]['message_id']))
-        if all(ids):
-            self.delivery.append(['album',[{'type':m['type'],'media':i} for m,i in zip(media,ids)],{}])
-
-    async def send_text(self,job,key,text,**extra):
-        if self.store.db.execute('SELECT 1 FROM sent WHERE job=? AND item=? AND kind=?',(job['id'],key,'text')).fetchone():
-            self.partial=True
-            return
-        result=await self.tg.call('sendMessage',chat_id=job['chat'],text=text,parse_mode='HTML',
-            link_preview_options={'is_disabled':True},**extra)
-        self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)',(job['id'],key,'text','',result['message_id']))
-
-    async def send_card(self,job,info,parts):
-        for i,part in enumerate(parts):
-            await self.send_text(job,'card' if i==0 else f'caption:{i}',part,**({'reply_markup':card_buttons(job,info)} if i==0 else {}))
-
-    async def replay(self,job,payload):
-        """Resend a cached delivery by file_id: instant, no download."""
-        for kind,ref,extra in payload['items']:
-            if kind=='album':
-                await self.tg.call('sendMediaGroup',chat_id=job['chat'],media=ref)
+    async def send_once(self, job, item, kind, path, *, ctx: Optional[_JobCtx] = None, **extra):
+        if self.store.db.execute('SELECT 1 FROM sent WHERE job=? AND item=? AND kind=?', (job['id'], item, kind)).fetchone():
+            if ctx is not None:
+                ctx.partial = True
             else:
-                method,field=SEND[kind]
-                await self.tg.call(method,chat_id=job['chat'],**{field:ref},**extra)
-        info=payload['info']
-        for i,part in enumerate(payload['card']):
-            await self.tg.call('sendMessage',chat_id=job['chat'],text=part,parse_mode='HTML',link_preview_options={'is_disabled':True},
-                **({'reply_markup':card_buttons(job,info)} if i==0 else {}))
+                self.partial = True
+            return
+        method, field_name = SEND[kind]
+        result = await self.tg.call(
+            method, chat_id=job['chat'],
+            **{field_name: path.as_uri() if isinstance(path, Path) else path}, **extra,
+        )
+        fids = file_ids(result)
+        file_id = fids[0] if fids else ''
+        self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)', (job['id'], item, kind, file_id, result['message_id']))
+        if file_id:
+            entry = [kind, file_id, {k: v for k, v in extra.items() if k in ('width', 'height', 'duration', 'supports_streaming', 'title', 'performer')}]
+            if ctx is not None:
+                ctx.delivery.append(entry)
+            else:
+                self.delivery.append(entry)
 
-    async def heartbeat(self,job,phase):
-        tick=0
+    async def send_album(self, job, index, media, *, ctx: Optional[_JobCtx] = None):
+        key = f'album:{index}'
+        if self.store.db.execute('SELECT 1 FROM sent WHERE job=? AND item=? AND kind=?', (job['id'], key, 'album')).fetchone():
+            if ctx is not None:
+                ctx.partial = True
+            return
+        result = await self.tg.call('sendMediaGroup', chat_id=job['chat'], media=media)
+        ids = [file_ids(m)[0] if file_ids(m) else '' for m in result]
+        self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)', (job['id'], key, 'album', json.dumps(ids), result[0]['message_id']))
+        if all(ids):
+            entry = ['album', [{'type': m['type'], 'media': i} for m, i in zip(media, ids)], {}]
+            if ctx is not None:
+                ctx.delivery.append(entry)
+
+    async def send_text(self, job, key, text, *, ctx: Optional[_JobCtx] = None, **extra):
+        if self.store.db.execute('SELECT 1 FROM sent WHERE job=? AND item=? AND kind=?', (job['id'], key, 'text')).fetchone():
+            if ctx is not None:
+                ctx.partial = True
+            return
+        result = await self.tg.call(
+            'sendMessage', chat_id=job['chat'], text=text, parse_mode='HTML',
+            link_preview_options={'is_disabled': True}, **extra,
+        )
+        self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)', (job['id'], key, 'text', '', result['message_id']))
+
+    async def send_card(self, job, info, parts, *, ctx: Optional[_JobCtx] = None):
+        for i, part in enumerate(parts):
+            await self.send_text(
+                job, 'card' if i == 0 else f'caption:{i}', part, ctx=ctx,
+                **({'reply_markup': card_buttons(job, info)} if i == 0 else {}),
+            )
+
+    async def replay(self, job, payload):
+        """Resend a cached delivery by file_id: instant, no download."""
+        for kind, ref, extra in payload['items']:
+            if kind == 'album':
+                await self.tg.call('sendMediaGroup', chat_id=job['chat'], media=ref)
+            else:
+                method, field_name = SEND[kind]
+                await self.tg.call(method, chat_id=job['chat'], **{field_name: ref}, **extra)
+        info = payload['info']
+        for i, part in enumerate(payload['card']):
+            await self.tg.call(
+                'sendMessage', chat_id=job['chat'], text=part, parse_mode='HTML',
+                link_preview_options={'is_disabled': True},
+                **({'reply_markup': card_buttons(job, info)} if i == 0 else {}),
+            )
+
+    async def heartbeat(self, job, phase):
+        tick = 0
         while True:
-            if tick%3==0 and job['id'] in self.progress_text:
+            if tick % 3 == 0 and job['id'] in self.progress_text:
                 with contextlib.suppress(TelegramError):
-                    await self.tg.draft(job['chat'],job['id'],self.progress_text[job['id']])
-            tick+=1
-            await self.tg.quiet('sendChatAction',chat_id=job['chat'],action='upload_document' if phase[0]=='upload' else 'upload_video')
+                    await self.tg.draft(job['chat'], job['id'], self.progress_text[job['id']])
+            tick += 1
+            await self.tg.quiet(
+                'sendChatAction', chat_id=job['chat'],
+                action='upload_document' if phase[0] == 'upload' else 'upload_video',
+            )
             await asyncio.sleep(4)
 
-    async def download(self,job,folder):
-        manifest=folder/'manifest.json'
+    async def download(self, job, folder: Path, cancel_event: asyncio.Event) -> FetchResult:
+        manifest = folder / 'manifest.json'
         if manifest.is_file():
-            data=json.loads(manifest.read_text())
-            files=[folder/n for n in data['files']]
+            data = json.loads(manifest.read_text())
+            files = [folder / n for n in data['files']]
             if all(f.is_file() for f in files):
-                return files,data['private']
+                thumb = Path(data['thumb']) if data.get('thumb') and Path(data['thumb']).is_file() else None
+                return FetchResult(
+                    files=files, engine=data.get('engine', 'resume'), private=bool(data.get('private')),
+                    resolved_url=data.get('resolved_url', job['url']), thumb_path=thumb,
+                )
             manifest.unlink()
-        # Personal cookies are never used on requests from other users.
-        cookies=cookie_path(job['url'],self.secrets) if job['user']==self.owner else None
-        first_cookies=cookies if cookies and cookies.name=='instagram.txt' else None
-        # Expired/challenged cookies must not block public posts: try both ways.
-        attempts=[first_cookies,None] if first_cookies else [None,cookies] if cookies else [None]
-        for i,jar in enumerate(attempts):
-            try:
-                files=await fetch_media(job['url'],folder,self.proxy,lambda s:self.progress(job,s),jar)
-                break
-            except DownloadError:
-                if i==len(attempts)-1:
-                    raise
-                log.warning('Job %s failed with%s cookies, retrying with%s',job['id'],'' if jar else 'out','' if attempts[i+1] else 'out')
-                await self.progress(job,'Пробую другим способом…',True)
-        files=rename_files(files,nice_name(post_info(folder,job['url'])))
-        manifest.write_text(json.dumps({'files':[f.name for f in files],'private':bool(jar)}))
-        return files,bool(jar)
 
-    async def process(self,job):
-        jid=job['id'];folder=self.root/'downloads'/str(jid);folder.mkdir(parents=True,exist_ok=True)
-        phase=['download'];pulse=asyncio.create_task(self.heartbeat(job,phase))
-        self.partial=False;self.delivery=[]
-        key=url_key(job['url'])
+        # Personal cookies are never used on requests from other users.
+        resolver = (lambda u: cookie_path(u, self.secrets)) if job['user'] == self.owner else None
+        res = await fetch_media_turbo(
+            job['url'], folder, self.proxy, lambda s: self.progress(job, s),
+            pool=self.pool, cookie_resolver=resolver, cancel_event=cancel_event,
+        )
+        res.files = rename_files(res.files, nice_name(post_info(folder, res.resolved_url or job['url'])))
+        manifest.write_text(json.dumps({
+            'files': [f.name for f in res.files],
+            'private': res.private,
+            'engine': res.engine,
+            'resolved_url': res.resolved_url,
+            'thumb': str(res.thumb_path) if res.thumb_path else '',
+        }))
+        return res
+
+    async def process(self, job):
+        jid = job['id']
+        t_job = time.monotonic()
+        folder = self.root / 'downloads' / str(jid)
+        folder.mkdir(parents=True, exist_ok=True)
+        phase = ['download']
+        pulse = asyncio.create_task(self.heartbeat(job, phase))
+        cancel_ev = asyncio.Event()
+        self.cancel_events[jid] = cancel_ev
+        ctx = _JobCtx()
+        key = url_key(job['url'])
+        dedup_key = (key, job['mode'])
+        owner_event: Optional[asyncio.Event] = None
+
         try:
-            hit=None if self.store.db.execute('SELECT 1 FROM sent WHERE job=?',(jid,)).fetchone() else self.store.cached(key,job['mode'],job['user'])
+            # In-flight coalescing: wait while identical (url_key, mode) is already downloading
+            while (existing := self._inflight.get(dedup_key)) is not None:
+                await existing.wait()
+
+            hit = None if self.store.db.execute('SELECT 1 FROM sent WHERE job=?', (jid,)).fetchone() else self.store.cached(key, job['mode'], job['user'])
             if hit:
                 try:
-                    phase[0]='upload'
-                    await self.progress(job,'Уже скачивал это. Отправляю сразу…',True)
-                    await self.replay(job,hit)
-                    await self.finish(job,None,'done')
+                    phase[0] = 'upload'
+                    await self.progress(job, 'Уже скачивал это. Отправляю сразу…', True)
+                    await self.replay(job, hit)
+                    await self.finish(job, None, 'done')
+                    log.info('Job %s cache replay done in %.2fs', jid, time.monotonic() - t_job)
                     return
                 except TelegramError as e:
-                    if e.code!=400:
+                    if e.code != 400:
                         raise
-                    log.warning('Job %s cache replay rejected; downloading again',jid)
-                    self.store.forget(key,job['mode'])
-            if shutil.disk_usage(self.root).free<6_000_000_000:
+                    log.warning('Job %s cache replay rejected; downloading again', jid)
+                    self.store.forget(key, job['mode'])
+
+            if dedup_key not in self._inflight:
+                owner_event = asyncio.Event()
+                self._inflight[dedup_key] = owner_event
+
+            if shutil.disk_usage(self.root).free < 6_000_000_000:
                 raise DownloadError('На сервере временно недостаточно места. Попробуйте позже.')
-            await self.progress(job,'Открываю ссылку…',True)
-            files,private=await self.download(job,folder)
-            info=post_info(folder,job['url']);stem=nice_name(info)
-            post_caption=info['description'] or instagram_caption(folder,job['url'])
-            phase[0]='upload'
-            if job['mode']=='audio':
-                source=next((f for f in files if f.suffix.lower() not in IMAGES),None)
+
+            await self.progress(job, 'Открываю ссылку…', True)
+            res = await self.download(job, folder, cancel_ev)
+            files = res.files
+            private = res.private
+            resolved_key = url_key(res.resolved_url) if res.resolved_url else key
+
+            info = post_info(folder, res.resolved_url or job['url'])
+            stem = nice_name(info)
+            post_caption = info['description'] or instagram_caption(folder, res.resolved_url or job['url'])
+
+            phase[0] = 'upload'
+            t_prep = time.monotonic()
+            prep_s = 0.0
+            t_upload = 0.0
+
+            if job['mode'] == 'audio':
+                source = next((f for f in files if f.suffix.lower() not in IMAGES), None)
                 if not source:
                     raise DownloadError('В этой публикации только фото, звука нет.')
-                await self.progress(job,'Вытаскиваю звук…',True)
-                track=await extract_audio(source,folder,stem,info)
-                await self.progress(job,'Отправляю звук…',True)
-                await self.send_once(job,track.name,'audio',track,title=(info['track'] or info['title'] or stem)[:64],
-                    performer=(info['artist'] or info['name'] or info['creator'] or '')[:64],**({'duration':info['duration']} if info['duration'] else {}))
-            elif job['mode']=='zip' or (job['mode']=='document' and len(files)>1):
-                await self.progress(job,'Собираю ZIP…',True)
-                archive=folder/(stem+'.zip')
+                await self.progress(job, 'Вытаскиваю звук…', True)
+                track = await extract_audio(source, folder, stem, info)
+                prep_s = time.monotonic() - t_prep
+                t_upload = time.monotonic()
+                await self.progress(job, 'Отправляю звук…', True)
+                await self.send_once(
+                    job, track.name, 'audio', track, ctx=ctx,
+                    title=(info['track'] or info['title'] or stem)[:64],
+                    performer=(info['artist'] or info['name'] or info['creator'] or '')[:64],
+                    **({'duration': info['duration']} if info['duration'] else {}),
+                )
+            elif job['mode'] == 'zip' or (job['mode'] == 'document' and len(files) > 1):
+                await self.progress(job, 'Собираю ZIP…', True)
+                archive = folder / (stem + '.zip')
+
                 def pack():
-                    with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_STORED) as z:
+                    with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_STORED) as z:
                         for f in files:
-                            z.write(f,f.name)
+                            z.write(f, f.name)
                         if post_caption:
-                            z.writestr('caption.txt',caption_text(info,post_caption,job['url']))
+                            z.writestr('caption.txt', caption_text(info, post_caption, job['url']))
+
                 await asyncio.to_thread(pack)
-                if archive.stat().st_size>MAX_BYTES:
+                prep_s = time.monotonic() - t_prep
+                if archive.stat().st_size > MAX_BYTES:
                     raise DownloadError('Архив больше 1,95 ГБ. Выберите «Оригинал» и отправьте отдельную ссылку.')
-                await self.progress(job,'Отправляю архив…',True)
-                await self.send_once(job,'archive','document',archive,disable_content_type_detection=True)
-            elif job['mode']=='video' and len(files)>1:
-                await self.progress(job,'Собираю альбом…',True)
-                media=[];loose=[]
-                for f in files:
-                    if f.suffix.lower() in IMAGES and f.stat().st_size<10_000_000 and f.suffix.lower()!='.gif':
-                        media.append({'type':'photo','media':f.as_uri()})
-                        continue
-                    video,vinfo,_=(None,None,None) if f.suffix.lower() in IMAGES else await playback(f,folder,f.stem)
+                t_upload = time.monotonic()
+                await self.progress(job, 'Отправляю архив…', True)
+                await self.send_once(job, 'archive', 'document', archive, ctx=ctx, disable_content_type_detection=True)
+            elif job['mode'] == 'video' and len(files) > 1:
+                await self.progress(job, 'Собираю альбом…', True)
+
+                async def prep_slide(f: Path):
+                    if f.suffix.lower() in IMAGES and f.stat().st_size < 10_000_000 and f.suffix.lower() != '.gif':
+                        return ('media', {'type': 'photo', 'media': f.as_uri()})
+                    if f.suffix.lower() in IMAGES:
+                        return ('loose', f)
+                    async with self._prep_sem:
+                        video, vinfo, _ = await playback(f, folder, f.stem)
                     if video:
-                        media.append({'type':'video','media':video.as_uri(),'supports_streaming':True,
-                            'width':vinfo['width'],'height':vinfo['height'],'duration':vinfo['duration']})
+                        return ('media', {
+                            'type': 'video', 'media': video.as_uri(), 'supports_streaming': True,
+                            'width': vinfo['width'], 'height': vinfo['height'], 'duration': vinfo['duration'],
+                        })
+                    return ('loose', f)
+
+                slide_tasks = [asyncio.create_task(prep_slide(f)) for f in files]
+                try:
+                    prepared = await asyncio.gather(*slide_tasks)
+                except BaseException:
+                    for st in slide_tasks:
+                        if not st.done():
+                            st.cancel()
+                    await asyncio.gather(*slide_tasks, return_exceptions=True)
+                    raise
+                media = [item for kind, item in prepared if kind == 'media']
+                loose = [item for kind, item in prepared if kind == 'loose']
+                prep_s = time.monotonic() - t_prep
+                t_upload = time.monotonic()
+                await self.progress(job, 'Отправляю альбом…', True)
+                for index in range(0, len(media), 10):
+                    chunk = media[index:index + 10]
+                    if len(chunk) == 1:
+                        m_item = chunk[0]
+                        await self.send_once(
+                            job, f'single:{index}', m_item['type'], m_item['media'], ctx=ctx,
+                            **{k: v for k, v in m_item.items() if k not in ('type', 'media')},
+                        )
                     else:
-                        loose.append(f)
-                await self.progress(job,'Отправляю альбом…',True)
-                for index in range(0,len(media),10):
-                    chunk=media[index:index+10]
-                    if len(chunk)==1:
-                        m=chunk[0];await self.send_once(job,f'single:{index}',m['type'],m['media'],**{k:v for k,v in m.items() if k not in ('type','media')})
-                    else:
-                        await self.send_album(job,index,chunk)
+                        await self.send_album(job, index, chunk, ctx=ctx)
                 for f in loose:
-                    await self.send_once(job,f.name,'document',f,disable_content_type_detection=True)
+                    await self.send_once(job, f.name, 'document', f, ctx=ctx, disable_content_type_detection=True)
             else:
-                f=files[0]
-                if job['mode']=='video':
-                    await self.progress(job,'Готовлю видео для просмотра…',True)
-                    is_photo=f.suffix.lower() in IMAGES
-                    if is_photo and f.stat().st_size<10_000_000:
+                f = files[0]
+                if job['mode'] == 'video':
+                    await self.progress(job, 'Готовлю видео для просмотра…', True)
+                    is_photo = f.suffix.lower() in IMAGES
+                    if is_photo and f.stat().st_size < 10_000_000:
+                        prep_s = time.monotonic() - t_prep
+                        t_upload = time.monotonic()
                         try:
-                            await self.send_once(job,f.name,'photo',f)
+                            await self.send_once(job, f.name, 'photo', f, ctx=ctx)
                         except TelegramError as e:
-                            if e.code!=400:
+                            if e.code != 400:
                                 raise
-                    video,vinfo,thumb=(None,None,None) if is_photo else await playback(f,folder,f.stem)
+                    video, vinfo, thumb = (None, None, None) if is_photo else await playback(
+                        f, folder, f.stem, prefetched_thumb=res.thumb_path,
+                    )
+                    if not is_photo:
+                        prep_s = time.monotonic() - t_prep
+                        t_upload = time.monotonic()
                     if video:
-                        await self.progress(job,'Отправляю видео…',True)
+                        await self.progress(job, 'Отправляю видео…', True)
                         try:
-                            await self.send_once(job,f.name,'video',video,supports_streaming=True,
-                                width=vinfo['width'],height=vinfo['height'],duration=vinfo['duration'],**({'thumbnail':thumb.as_uri()} if thumb else {}))
+                            await self.send_once(
+                                job, f.name, 'video', video, ctx=ctx, supports_streaming=True,
+                                width=vinfo['width'], height=vinfo['height'], duration=vinfo['duration'],
+                                **({'thumbnail': thumb.as_uri()} if thumb else {}),
+                            )
                         except TelegramError as e:
-                            if e.code!=400:
+                            if e.code != 400:
                                 raise
                             log.warning('Video rejected; delivering original as document')
-                await self.progress(job,'Отправляю оригинал…',True)
-                await self.send_once(job,f.name,'document',f,disable_content_type_detection=True)
-            parts=card_parts(info,post_caption,job['url'])
-            await self.send_card(job,info,parts)
-            if not self.partial and self.delivery:
-                self.store.remember(key,job['mode'],job['user'],private,{'items':self.delivery,'card':parts,'info':info})
-            await self.finish(job,None,'done')
-            shutil.rmtree(folder,ignore_errors=True)
-        except asyncio.CancelledError:
-            state=self.store.db.execute('SELECT state FROM jobs WHERE id=?',(jid,)).fetchone()[0]
-            if state=='cancelled':
-                await self.finish(job,'Загрузка отменена.','cancelled');shutil.rmtree(folder,ignore_errors=True)
-            else:
-                self.store.execute("UPDATE jobs SET state='queued' WHERE id=?",(jid,))
-            raise
-        except (DownloadError,TelegramError,asyncio.TimeoutError) as e:
-            text=str(e) if not isinstance(e,asyncio.TimeoutError) else 'Загрузка заняла слишком много времени. Попробуйте ещё раз.'
-            log.warning('Job %s failed (%s): %s',jid,type(e).__name__,text)
-            self.store.execute('UPDATE jobs SET error=? WHERE id=?',(text,jid))
-            with contextlib.suppress(TelegramError):
-                await self.finish(job,html.escape(text),'failed')
-            self.store.execute("UPDATE jobs SET state='failed' WHERE id=?",(jid,))
-            shutil.rmtree(folder,ignore_errors=True)
-        except Exception as e:
-            log.error('Job %s unexpected failure: %s',jid,type(e).__name__)
-            self.store.execute('UPDATE jobs SET error=? WHERE id=?',(type(e).__name__,jid))
-            self.store.execute("UPDATE jobs SET state='failed' WHERE id=?",(jid,))
-            with contextlib.suppress(TelegramError):
-                await self.finish(job,'Не удалось завершить загрузку. Попробуйте ещё раз.','failed')
-            shutil.rmtree(folder,ignore_errors=True)
-        finally:
-            state=self.store.db.execute('SELECT state FROM jobs WHERE id=?',(jid,)).fetchone()
-            if state and state[0] in ('done','failed','cancelled'):
-                shutil.rmtree(folder,ignore_errors=True)
-            pulse.cancel()
-            await asyncio.gather(pulse,return_exceptions=True)
+                else:
+                    t_upload = time.monotonic()
+                await self.progress(job, 'Отправляю оригинал…', True)
+                await self.send_once(job, f.name, 'document', f, ctx=ctx, disable_content_type_detection=True)
 
-    async def worker(self):
-        # One download at a time keeps the shared VPS responsive and progress unambiguous.
+            parts = card_parts(info, post_caption, job['url'])
+            await self.send_card(job, info, parts, ctx=ctx)
+            upload_s = time.monotonic() - t_upload if t_upload else 0.0
+
+            if not ctx.partial and ctx.delivery:
+                payload = {'items': ctx.delivery, 'card': parts, 'info': info}
+                self.store.remember(key, job['mode'], job['user'], private, payload)
+                if resolved_key and resolved_key != key:
+                    self.store.remember(resolved_key, job['mode'], job['user'], private, payload)
+
+            await self.finish(job, None, 'done')
+            log.info(
+                'Job %s done engine=%s files=%d extract=%.2fs dl=%.2fs prep=%.2fs upload=%.2fs total=%.2fs',
+                jid, res.engine, len(files), res.extract_s, res.download_s, prep_s, upload_s, time.monotonic() - t_job,
+            )
+            shutil.rmtree(folder, ignore_errors=True)
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            state = self.store.db.execute('SELECT state FROM jobs WHERE id=?', (jid,)).fetchone()[0]
+            if state == 'cancelled':
+                with contextlib.suppress(TelegramError):
+                    await self.finish(job, 'Загрузка отменена.', 'cancelled')
+                shutil.rmtree(folder, ignore_errors=True)
+            else:
+                self.store.execute("UPDATE jobs SET state='queued' WHERE id=?", (jid,))
+            raise
+        except (DownloadError, TelegramError, asyncio.TimeoutError) as e:
+            text = str(e) if not isinstance(e, asyncio.TimeoutError) else 'Загрузка заняла слишком много времени. Попробуйте ещё раз.'
+            log.warning('Job %s failed (%s) in %.2fs: %s', jid, type(e).__name__, time.monotonic() - t_job, text)
+            self.store.execute('UPDATE jobs SET error=? WHERE id=?', (text, jid))
+            with contextlib.suppress(TelegramError):
+                await self.finish(job, html.escape(text), 'failed')
+            self.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (jid,))
+            shutil.rmtree(folder, ignore_errors=True)
+        except Exception as e:
+            log.exception('Job %s unexpected failure: %s', jid, type(e).__name__)
+            self.store.execute('UPDATE jobs SET error=? WHERE id=?', (type(e).__name__, jid))
+            self.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (jid,))
+            with contextlib.suppress(TelegramError):
+                await self.finish(job, 'Не удалось завершить загрузку. Попробуйте ещё раз.', 'failed')
+            shutil.rmtree(folder, ignore_errors=True)
+        finally:
+            self.cancel_events.pop(jid, None)
+            if owner_event is not None:
+                if self._inflight.get(dedup_key) is owner_event:
+                    self._inflight.pop(dedup_key, None)
+                owner_event.set()
+                self._queue_event.set()
+            state = self.store.db.execute('SELECT state FROM jobs WHERE id=?', (jid,)).fetchone()
+            if state and state[0] in ('done', 'failed', 'cancelled'):
+                shutil.rmtree(folder, ignore_errors=True)
+            pulse.cancel()
+            await asyncio.gather(pulse, return_exceptions=True)
+
+    def _claim_next_job(self):
+        rows = self.store.db.execute(
+            "SELECT * FROM jobs WHERE state='queued' AND status_message IS NOT NULL ORDER BY id LIMIT 20"
+        ).fetchall()
+        for job in rows:
+            # Do not burn a worker slot on a duplicate URL whose identical download is already running
+            if (url_key(job['url']), job['mode']) in self._inflight:
+                continue
+            self.store.execute("UPDATE jobs SET state='running' WHERE id=?", (job['id'],))
+            return job
+        return None
+
+    async def worker(self, worker_id: int = 0):
         while not self.stop.is_set():
-            job=self.store.db.execute("SELECT * FROM jobs WHERE state='queued' AND status_message IS NOT NULL ORDER BY id LIMIT 1").fetchone()
+            job = self._claim_next_job()
             if not job:
-                await asyncio.sleep(.3);continue
-            self.store.execute("UPDATE jobs SET state='running' WHERE id=?",(job['id'],))
-            task=asyncio.create_task(self.process(job));self.active[job['id']]=task
+                self._queue_event.clear()
+                # Re-check after clear to close wakeup race
+                job = self._claim_next_job()
+                if not job:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._queue_event.wait(), timeout=2.0)
+                    continue
+            # Wake sibling workers immediately if more jobs remain queued
+            self._queue_event.set()
+            task = asyncio.create_task(self.process(job))
+            self.active[job['id']] = task
             try:
                 await task
             except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
                 if self.stop.is_set():
                     raise
+            except Exception:
+                log.exception('Worker %d caught unexpected failure on job %s', worker_id, job['id'])
             finally:
-                self.active.pop(job['id'],None)
+                self.active.pop(job['id'], None)
 
     async def dispatch(self):
         while not self.stop.is_set():
-            for row in self.store.pending():
+            rows = self.store.pending()
+            if not rows:
+                self._inbox_event.clear()
+                rows = self.store.pending()
+                if not rows:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._inbox_event.wait(), timeout=1.0)
+                    continue
+            for row in rows:
                 try:
                     await self.handle(json.loads(row['body']))
                 except TelegramError as e:
-                    log.warning('Update %s Telegram failure %s',row['id'],e.code)
-                    if e.code in (429,503):
-                        await asyncio.sleep(3);break
+                    log.warning('Update %s Telegram failure %s', row['id'], e.code)
+                    if e.code in (429, 503):
+                        await asyncio.sleep(3)
+                        break
                 except Exception as e:
-                    log.error('Update %s failed: %s',row['id'],type(e).__name__)
-                self.store.execute('UPDATE inbox SET done=1,body=? WHERE id=?',('{}',row['id']))
-            await asyncio.sleep(.2)
+                    log.error('Update %s failed: %s', row['id'], type(e).__name__)
+                self.store.execute('UPDATE inbox SET done=1,body=? WHERE id=?', ('{}', row['id']))
 
     async def janitor(self):
         while not self.stop.is_set():
             try:
-                count=cleanup_jobs(self.store,self.root,self.active)
+                count = cleanup_jobs(self.store, self.root, self.active)
                 if count:
-                    log.info('Removed %s orphan job folders',count)
+                    log.info('Removed %s orphan job folders', count)
             except OSError as e:
-                log.warning('Cleanup will retry: %s',type(e).__name__)
+                log.warning('Cleanup will retry: %s', type(e).__name__)
             await asyncio.sleep(300)
 
     async def poll(self):
         while not self.stop.is_set():
             try:
-                updates=await self.tg.call('getUpdates',offset=self.store.offset(),timeout=30,
-                    allowed_updates=['message','callback_query','stopped_message_generation'])
-                self.store.ingest(updates)
-                (self.root/'healthy').touch()
-
+                updates = await self.tg.call(
+                    'getUpdates', offset=self.store.offset(), timeout=30,
+                    allowed_updates=['message', 'callback_query', 'stopped_message_generation'],
+                )
+                if updates:
+                    self.store.ingest(updates)
+                    self._inbox_event.set()
+                (self.root / 'healthy').touch()
             except TelegramError as e:
-                log.warning('Polling failure %s',e.code);await asyncio.sleep(5)
+                log.warning('Polling failure %s', e.code)
+                await asyncio.sleep(5)
 
     async def run(self):
-        self.proxy_server,self.proxy=await start_proxy()
-        me=await self.tg.call('getMe')
-        log.info('Started @%s',me['username'])
-        await self.tg.call('deleteWebhook',drop_pending_updates=False)
-        await self.tg.call('setMyCommands',commands=[{'command':c,'description':d} for c,d in [
-            ('start','Скачать по ссылке'),('settings','Видео, оригинал, ZIP или звук'),('status','Мои загрузки'),('cancel','Отменить загрузки'),('help','Как пользоваться')]])
-        for sig in (signal.SIGTERM,signal.SIGINT):
-            asyncio.get_running_loop().add_signal_handler(sig,self.stop.set)
-        tasks=[asyncio.create_task(f()) for f in (self.worker,self.dispatch,self.poll,self.janitor)]
-        stop_task=asyncio.create_task(self.stop.wait())
-        done,_=await asyncio.wait([*tasks,stop_task],return_when=asyncio.FIRST_COMPLETED)
+        self.proxy_server, self.proxy = await start_proxy()
+        self.pool = HttpPool(self.proxy)
+        me = await self.tg.call('getMe')
+        log.info('Started @%s (workers=%d)', me['username'], self.max_workers)
+        await self.tg.call('deleteWebhook', drop_pending_updates=False)
+        await self.tg.call('setMyCommands', commands=[{'command': c, 'description': d} for c, d in [
+            ('start', 'Скачать по ссылке'),
+            ('settings', 'Видео, оригинал, ZIP или звук'),
+            ('status', 'Мои загрузки'),
+            ('cancel', 'Отменить загрузки'),
+            ('help', 'Как пользоваться'),
+        ]])
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            asyncio.get_running_loop().add_signal_handler(sig, self.stop.set)
+        self._inbox_event.set()
+        self._queue_event.set()
+        tasks = [
+            *(asyncio.create_task(self.worker(i)) for i in range(self.max_workers)),
+            asyncio.create_task(self.dispatch()),
+            asyncio.create_task(self.poll()),
+            asyncio.create_task(self.janitor()),
+        ]
+        stop_task = asyncio.create_task(self.stop.wait())
+        done, _ = await asyncio.wait([*tasks, stop_task], return_when=asyncio.FIRST_COMPLETED)
         self.stop.set()
         for t in tasks:
             t.cancel()
+        for t in list(self.active.values()):
+            t.cancel()
+        for t in list(self._bg_tasks):
+            t.cancel()
         stop_task.cancel()
-        results=await asyncio.gather(*tasks,return_exceptions=True)
-        self.proxy_server.close();await self.proxy_server.wait_closed();await self.tg.close()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if self.active:
+            await asyncio.gather(*list(self.active.values()), return_exceptions=True)
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+        shutdown_executors()
+        if self.pool is not None:
+            await self.pool.close()
+        self.proxy_server.close()
+        await self.proxy_server.wait_closed()
+        await self.tg.close()
         for result in results:
-            if isinstance(result,Exception):
+            if isinstance(result, Exception):
                 raise result
 
 
 def main():
-    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+
     async def serve():
         await App().run()
+
     asyncio.run(serve())
 
-if __name__=='__main__':
+
+if __name__ == '__main__':
     main()
