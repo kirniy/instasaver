@@ -20,6 +20,7 @@ log = logging.getLogger('instasaver.quick')
 ASSETS_DIR = Path(__file__).resolve().parent.parent / 'assets'
 ICONS_DIR = ASSETS_DIR / 'icons'
 SHORTCUT_FILE = ASSETS_DIR / 'Instasaver.shortcut'
+DEFAULT_ICLOUD_SHORTCUT_URL = 'https://www.icloud.com/shortcuts/989c83c3891e46b8b7f4a11358d51597'
 
 _ALLOWED_ICONS = {
     'favicon.png',
@@ -59,8 +60,7 @@ def _setup_html(token: str, base_url: str, bot_username: str) -> str:
     bot_user = bot_username.lstrip('@') or 'instasaver_kirniy_bot'
     bot_link = f'https://t.me/{html.escape(bot_user)}'
     pair_url = f'shortcuts://run-shortcut?name=Instasaver&input=text&text={quote("PAIR:" + token, safe="")}'
-    shortcut_dl_url = base_url.rstrip('/') + '/download/Instasaver.shortcut'
-    import_url = f'shortcuts://import-shortcut?url={quote(shortcut_dl_url, safe="")}&name=Instasaver'
+    import_url = os.getenv('SHORTCUT_ICLOUD_URL', DEFAULT_ICLOUD_SHORTCUT_URL).strip() or DEFAULT_ICLOUD_SHORTCUT_URL
     bookmarklet_href = (
         "javascript:(()=>{const u=encodeURIComponent(location.href);"
         f"window.open({json.dumps(base_url.rstrip('/') + '/share/' + token + '?popup=1&url=')}+u,"
