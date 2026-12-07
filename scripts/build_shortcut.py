@@ -98,12 +98,12 @@ def build_shortcut_dict(base_url: str) -> dict:
                 'WFTextActionText': 'PASTE_KEY',
             },
         },
-        # 1. Extract URLs DIRECTLY from Shortcut Input (works for TikTok, Instagram, YouTube, X, Safari!)
+        # 1. Extract URLs DIRECTLY from Shortcut Input (WFTextTokenString binds the blue Shortcut Input pill!)
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.link',
             'WFWorkflowActionParameters': {
                 'UUID': u_share_urls,
-                'WFInput': _ext_input_attach(),
+                'WFInput': _token_string('', _ext_input_attach()),
             },
         },
         # 2. If Share Sheet provided a URL -> use first URL; else -> extract first URL from Clipboard
@@ -146,7 +146,7 @@ def build_shortcut_dict(base_url: str) -> dict:
             'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.link',
             'WFWorkflowActionParameters': {
                 'UUID': u_clip_urls,
-                'WFInput': _output_attach(u_clipboard, 'Clipboard'),
+                'WFInput': _token_string('', _output_attach(u_clipboard, 'Clipboard')),
             },
         },
         {
