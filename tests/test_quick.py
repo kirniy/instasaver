@@ -83,8 +83,8 @@ async def test_quick_share_end_to_end(tmp_path, monkeypatch):
                 assert r.headers.get('X-Frame-Options') == 'DENY'
                 html_text = await r.text()
                 assert 'shortcuts://run-shortcut?name=Instasaver' in html_text
+                assert 'shortcuts://import-shortcut?url=' in html_text
                 assert f'/manifest/{tok}.webmanifest' in html_text
-                assert '/download/Instasaver.shortcut' in html_text
                 assert '—' not in html_text  # zero em-dashes
 
             async with cli.get(f'{base}/s/invalid-token') as r:

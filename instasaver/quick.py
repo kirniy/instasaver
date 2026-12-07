@@ -59,6 +59,8 @@ def _setup_html(token: str, base_url: str, bot_username: str) -> str:
     bot_user = bot_username.lstrip('@') or 'instasaver_kirniy_bot'
     bot_link = f'https://t.me/{html.escape(bot_user)}'
     pair_url = f'shortcuts://run-shortcut?name=Instasaver&input=text&text={quote("PAIR:" + token, safe="")}'
+    shortcut_dl_url = base_url.rstrip('/') + '/download/Instasaver.shortcut'
+    import_url = f'shortcuts://import-shortcut?url={quote(shortcut_dl_url, safe="")}&name=Instasaver'
     bookmarklet_href = (
         "javascript:(()=>{const u=encodeURIComponent(location.href);"
         f"window.open({json.dumps(base_url.rstrip('/') + '/share/' + token + '?popup=1&url=')}+u,"
@@ -408,8 +410,8 @@ def _setup_html(token: str, base_url: str, bot_username: str) -> str:
             <div class="step-num">1</div>
             <div>
               <h2>Добавьте команду Instasaver</h2>
-              <p>Официально подписанная команда для iPhone, iPad и Mac. Появится в меню «Поделиться» всех приложений.</p>
-              <a class="btn-primary" href="/download/Instasaver.shortcut">Добавить в «Команды»</a>
+              <p>Официально подписанная команда для iPhone, iPad и Mac. Откроется приложение «Команды»: нажмите «Добавить команду», затем вернитесь сюда для шага 2.</p>
+              <a class="btn-primary" href="{html.escape(import_url)}">Добавить в «Команды»</a>
             </div>
           </li>
           <li class="step">
