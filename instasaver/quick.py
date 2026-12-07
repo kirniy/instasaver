@@ -20,7 +20,7 @@ log = logging.getLogger('instasaver.quick')
 ASSETS_DIR = Path(__file__).resolve().parent.parent / 'assets'
 ICONS_DIR = ASSETS_DIR / 'icons'
 SHORTCUT_FILE = ASSETS_DIR / 'Instasaver.shortcut'
-DEFAULT_ICLOUD_SHORTCUT_URL = 'https://www.icloud.com/shortcuts/1b34f4656f0c4562a211543252c5c023'
+DEFAULT_ICLOUD_SHORTCUT_URL = 'https://www.icloud.com/shortcuts/ffd28c55022a41e8baa2c98823193cfb'
 
 _ALLOWED_ICONS = {
     'favicon.png',

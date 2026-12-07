@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """Build and Apple-sign the ultra-clean `Instasaver.shortcut` for iOS, iPadOS, and macOS.
 
-Uses Apple's native `WFWorkflowImportQuestions` during install (zero iCloud Drive file
-permissions, zero folder bookmark prompts, 100% native on iOS 15-26 & macOS):
-  - On install, Shortcuts asks once: "Вставьте личный ключ из страницы настройки Instasaver".
-  - On run from Share Sheet (Instagram, TikTok, YouTube, X, Threads, Pinterest, Reddit, Safari),
-    Quick Actions, Action Button, or Back Tap (falls back to Clipboard when no Share input):
-    extracts the first URL, POSTs it to `/api/ingest` with `Authorization: Bearer <token>`,
-    and displays the server's confirmation notification while you stay in the current app.
+Passes Shortcut Input directly to `Get URLs from Input` (never coercing URL objects through
+`detect.text`, which breaks TikTok/Instagram Share Sheet URLs), falling back to Clipboard URLs
+when invoked via Action Button, Back Tap, or Spotlight.
 
 Usage:
   python3 scripts/build_shortcut.py [--base-url https://instasaver.82-38-148-239.sslip.io]
@@ -84,16 +80,17 @@ def build_shortcut_dict(base_url: str) -> dict:
     ingest_url = base_url.rstrip('/') + '/api/ingest'
 
     u_token = _uid()
-    u_input_text = _uid()
-    g_has_input = _uid()
+    u_share_urls = _uid()
+    g_has_url = _uid()
+    u_first_share = _uid()
     u_clipboard = _uid()
-    u_detect_urls = _uid()
-    u_first_url = _uid()
+    u_clip_urls = _uid()
+    u_first_clip = _uid()
     u_http_post = _uid()
     u_get_msg = _uid()
 
     actions = [
-        # 0. Personal token (configured once via Shortcuts Setup / Import Question)
+        # 0. Personal token (configured once during install via Shortcuts Setup / Import Question)
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.gettext',
             'WFWorkflowActionParameters': {
@@ -101,35 +98,43 @@ def build_shortcut_dict(base_url: str) -> dict:
                 'WFTextActionText': 'PASTE_KEY',
             },
         },
-        # 1. Read Share Sheet / Shortcut Input as text
+        # 1. Extract URLs DIRECTLY from Shortcut Input (works for TikTok, Instagram, YouTube, X, Safari!)
         {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.text',
+            'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.link',
             'WFWorkflowActionParameters': {
-                'UUID': u_input_text,
+                'UUID': u_share_urls,
                 'WFInput': _ext_input_attach(),
             },
         },
-        # 2. If Shortcut Input has any value -> Payload = InputText; else -> Payload = Clipboard
+        # 2. If Share Sheet provided a URL -> use first URL; else -> extract first URL from Clipboard
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
             'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_has_input,
+                'GroupingIdentifier': g_has_url,
                 'WFCondition': 100,  # Has Any Value
                 'WFControlFlowMode': 0,
-                'WFInput': {'Type': 'Variable', 'Variable': _output_attach(u_input_text, 'Text')},
+                'WFInput': {'Type': 'Variable', 'Variable': _output_attach(u_share_urls, 'URLs')},
+            },
+        },
+        {
+            'WFWorkflowActionIdentifier': 'is.workflow.actions.getitemfromlist',
+            'WFWorkflowActionParameters': {
+                'UUID': u_first_share,
+                'WFInput': _output_attach(u_share_urls, 'URLs'),
+                'WFItemSpecifier': 'First Item',
             },
         },
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.setvariable',
             'WFWorkflowActionParameters': {
-                'WFInput': _output_attach(u_input_text, 'Text'),
-                'WFVariableName': 'Payload',
+                'WFInput': _output_attach(u_first_share, 'Item from List'),
+                'WFVariableName': 'TargetURL',
             },
         },
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
             'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_has_input,
+                'GroupingIdentifier': g_has_url,
                 'WFControlFlowMode': 1,  # Otherwise
             },
         },
@@ -138,36 +143,35 @@ def build_shortcut_dict(base_url: str) -> dict:
             'WFWorkflowActionParameters': {'UUID': u_clipboard},
         },
         {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.setvariable',
-            'WFWorkflowActionParameters': {
-                'WFInput': _output_attach(u_clipboard, 'Clipboard'),
-                'WFVariableName': 'Payload',
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_has_input,
-                'WFControlFlowMode': 2,  # End If
-            },
-        },
-        # 3. Extract first URL from Payload
-        {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.link',
             'WFWorkflowActionParameters': {
-                'UUID': u_detect_urls,
-                'WFInput': _var_attach('Payload'),
+                'UUID': u_clip_urls,
+                'WFInput': _output_attach(u_clipboard, 'Clipboard'),
             },
         },
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.getitemfromlist',
             'WFWorkflowActionParameters': {
-                'UUID': u_first_url,
-                'WFInput': _output_attach(u_detect_urls, 'URLs'),
+                'UUID': u_first_clip,
+                'WFInput': _output_attach(u_clip_urls, 'URLs'),
                 'WFItemSpecifier': 'First Item',
             },
         },
-        # 4. POST URL straight to Instasaver ingest API (~50 ms response)
+        {
+            'WFWorkflowActionIdentifier': 'is.workflow.actions.setvariable',
+            'WFWorkflowActionParameters': {
+                'WFInput': _output_attach(u_first_clip, 'Item from List'),
+                'WFVariableName': 'TargetURL',
+            },
+        },
+        {
+            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
+            'WFWorkflowActionParameters': {
+                'GroupingIdentifier': g_has_url,
+                'WFControlFlowMode': 2,  # End If
+            },
+        },
+        # 3. POST TargetURL straight to Instasaver ingest API (~50 ms response)
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.downloadurl',
             'WFWorkflowActionParameters': {
@@ -179,14 +183,14 @@ def build_shortcut_dict(base_url: str) -> dict:
                 ]),
                 'WFHTTPMethod': 'POST',
                 'WFJSONValues': _dict_field([
-                    ('url', _token_string('', _output_attach(u_first_url, 'Item from List'))),
+                    ('url', _token_string('', _var_attach('TargetURL'))),
                     ('source', 'apple_shortcut'),
                 ]),
                 'WFURL': ingest_url,
                 'ShowHeaders': True,
             },
         },
-        # 5. Show server confirmation message as a native notification
+        # 4. Show server confirmation message as a native notification
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.getvalueforkey',
             'WFWorkflowActionParameters': {
@@ -220,6 +224,7 @@ def build_shortcut_dict(base_url: str) -> dict:
             'WFSafariWebPageContentItem',
             'WFStringContentItem',
             'WFRichTextContentItem',
+            'WFArticleContentItem',
         ],
         'WFWorkflowMinimumClientVersion': 900,
         'WFWorkflowMinimumClientVersionString': '900',
