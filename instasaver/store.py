@@ -1,4 +1,5 @@
 import json
+import secrets
 import sqlite3
 import time
 
@@ -17,6 +18,8 @@ CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,update_id I
 CREATE TABLE IF NOT EXISTS settings(user INTEGER PRIMARY KEY,mode TEXT);
 CREATE TABLE IF NOT EXISTS sent(job INTEGER,item TEXT,kind TEXT,file_id TEXT,message INTEGER,PRIMARY KEY(job,item,kind));
 CREATE TABLE IF NOT EXISTS cache(key TEXT,mode TEXT,user INTEGER,private INTEGER,payload TEXT,created REAL,PRIMARY KEY(key,mode,user));
+CREATE TABLE IF NOT EXISTS tokens(token TEXT PRIMARY KEY,user INTEGER NOT NULL,chat INTEGER NOT NULL,created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_tokens_user ON tokens(user);
 ''')
         if 'error' not in {r[1] for r in self.db.execute('PRAGMA table_info(jobs)')}:
             self.db.execute('ALTER TABLE jobs ADD COLUMN error TEXT')
@@ -64,3 +67,24 @@ CREATE TABLE IF NOT EXISTS cache(key TEXT,mode TEXT,user INTEGER,private INTEGER
 
     def forget(self,key,mode):
         self.execute('DELETE FROM cache WHERE key=? AND mode=?',(key,mode))
+
+    def get_or_create_token(self,user,chat):
+        row=self.db.execute('SELECT token,chat FROM tokens WHERE user=? ORDER BY created DESC LIMIT 1',(user,)).fetchone()
+        if row:
+            if row['chat']!=chat:
+                self.execute('UPDATE tokens SET chat=? WHERE token=?',(chat,row['token']))
+            return row['token']
+        return self.reset_token(user,chat)
+
+    def reset_token(self,user,chat):
+        tok=secrets.token_urlsafe(24)
+        with self.db:
+            self.db.execute('DELETE FROM tokens WHERE user=?',(user,))
+            self.db.execute('INSERT INTO tokens(token,user,chat,created) VALUES(?,?,?,?)',(tok,user,chat,time.time()))
+        return tok
+
+    def resolve_token(self,token):
+        if not token or not isinstance(token,str) or len(token)>128:
+            return None
+        row=self.db.execute('SELECT user,chat FROM tokens WHERE token=?',(token,)).fetchone()
+        return {'user':row['user'],'chat':row['chat']} if row else None

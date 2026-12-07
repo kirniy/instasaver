@@ -30,6 +30,7 @@ from .media import (
     shutdown_executors,
 )
 from .net import HttpPool, start_proxy, validate_url
+from .quick import QuickServer
 from .store import Store
 from .telegram import Telegram, TelegramError, rich_html
 
@@ -45,7 +46,8 @@ WELCOME = (
     'Отдельная карточка: автор, подпись, лайки, кнопка «Звук».\n\n'
     'Повторная ссылка приходит мгновенно.\n\n'
     '<b>Формат по умолчанию</b>: /settings\n'
-    '<b>Видео</b> смотреть в чате, <b>Оригинал</b> файлом, <b>ZIP</b> архивом, <b>Звук</b> mp3.'
+    '<b>Видео</b> смотреть в чате, <b>Оригинал</b> файлом, <b>ZIP</b> архивом, <b>Звук</b> mp3.\n\n'
+    '<b>Кнопка «Поделиться» (iPhone / Mac / Android)</b>: /quick'
 )
 SEND = {
     'video': ('sendVideo', 'video'),
@@ -180,7 +182,10 @@ def links(message):
 
 def buttons(job=None):
     return {'inline_keyboard': [[{'text': 'Отменить', 'callback_data': f'cancel:{job}', 'style': 'danger'}]]} if job else {
-        'inline_keyboard': [[{'text': name, 'callback_data': 'mode:' + mode, 'style': 'primary'} for mode, name in MODES.items()]]
+        'inline_keyboard': [
+            [{'text': name, 'callback_data': 'mode:' + mode, 'style': 'primary'} for mode, name in MODES.items()],
+            [{'text': '⚡ Кнопка «Поделиться» (iPhone / Android)', 'callback_data': 'quick:open'}],
+        ]
     }
 
 
@@ -192,6 +197,11 @@ class App:
         self.owner = int(os.environ['OWNER_ID'])
         self.allowed = {int(x) for x in os.getenv('ALLOWED_USER_IDS', '').split(',') if x.strip()}
         self.max_workers = max(1, min(6, int(os.getenv('MAX_CONCURRENT_JOBS', '3'))))
+        self.quick_base_url = os.getenv('QUICK_BASE_URL', 'https://instasaver.82-38-148-239.sslip.io').rstrip('/')
+        self.quick_host = os.getenv('QUICK_HOST', '127.0.0.1')
+        self.quick_port = int(os.getenv('QUICK_PORT', '8093'))
+        self.quick_server: Optional[QuickServer] = None
+        self._ext_seq = 0
         self.store = Store(self.root / 'state.sqlite3')
         self.tg = Telegram(os.environ['BOT_TOKEN'], os.getenv('BOT_API_URL', 'http://127.0.0.1:8081'))
         self.proxy_server = None
@@ -234,6 +244,10 @@ class App:
                 await self.cancel(int(data[7:]), user)
             elif data.startswith('audio:') and data[6:].isdigit():
                 await self.audio(int(data[6:]), user, u['update_id'])
+            elif data == 'quick:open':
+                await self.send_quick_menu(user, user)
+            elif data == 'quick:reset':
+                await self.send_quick_menu(user, user, reset=True)
             return
         if 'stopped_message_generation' in u:
             s = u['stopped_message_generation']
@@ -259,6 +273,9 @@ class App:
             return
         if command == '/settings':
             await self.tg.message(chat, f'Формат по умолчанию: <b>{MODES[self.store.mode(user)]}</b>.', reply_markup=buttons())
+            return
+        if command in ('/quick', '/shortcut'):
+            await self.send_quick_menu(chat, user)
             return
         if command == '/cancel':
             jobs = self.store.db.execute("SELECT id FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchall()
@@ -317,6 +334,83 @@ class App:
                 self._spawn_bg(self.tg.reaction(chat, m['message_id'], '👀'))
             self._queue_event.set()
 
+    async def send_quick_menu(self, chat, user, *, reset=False):
+        tok = self.store.reset_token(user, chat) if reset else self.store.get_or_create_token(user, chat)
+        setup_url = f'{self.quick_base_url}/s/{tok}'
+        prefix = '<b>Личная ссылка обновлена.</b> Предыдущий ключ отозван.\n\n' if reset else ''
+        text = (
+            prefix
+            + '<b>Быстрая отправка из меню «Поделиться»</b>\n\n'
+            'Сохраняйте посты из Instagram, TikTok, YouTube и X в одно касание, не открывая Telegram:\n'
+            'iPhone / iPad / Mac: официальная команда Apple (подключается без копирования ключа)\n'
+            'Android: кнопка прямо в системном меню «Поделиться» (без Google Play)\n'
+            'Компьютер: кнопка для панели закладок\n\n'
+            'Откройте вашу личную страницу настройки в Safari (iPhone) или Chrome (Android):'
+        )
+        markup = {
+            'inline_keyboard': [
+                [{'text': '⚡ Настроить в один клик', 'url': setup_url}],
+                [{'text': '🔄 Сбросить личную ссылку', 'callback_data': 'quick:reset'}],
+            ]
+        }
+        await self.tg.message(chat, text, reply_markup=markup)
+
+    async def enqueue_external(self, user: int, chat: int, raw_text: str, *,
+                               mode: Optional[str] = None, source: str = 'quick') -> tuple[int, dict]:
+        """Enqueue a URL submitted via Apple Shortcut, Android PWA Share Target, or Bookmarklet."""
+        if self.allowed and user not in self.allowed:
+            return 403, {'ok': False, 'message': 'Этот Instasaver доступен владельцу бота.'}
+        urls = links({'text': raw_text or ''})
+        if not urls:
+            return 400, {'ok': False, 'message': 'Ссылка не найдена.'}
+        url = urls[0]
+        try:
+            validate_url(url)
+        except ValueError as e:
+            return 400, {'ok': False, 'message': str(e)}
+        clean_mode = mode if mode in MODES else None
+
+        pending = self.store.db.execute(
+            "SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)
+        ).fetchone()[0]
+        total = self.store.db.execute(
+            "SELECT count(*) FROM jobs WHERE state IN ('queued','running')"
+        ).fetchone()[0]
+        if pending >= 8 or total >= 40:
+            return 429, {'ok': False, 'message': 'Очередь заполнена. Дождитесь текущих загрузок.'}
+        recent = self.store.db.execute(
+            'SELECT count(*) FROM jobs WHERE user=? AND created>?', (user, time.time() - 3600)
+        ).fetchone()[0]
+        if recent >= 60:
+            return 429, {'ok': False, 'message': 'За час уже принято 60 ссылок. Попробуйте позже.'}
+
+        self._ext_seq = (self._ext_seq + 1) % 1000
+        ext_uid = -(int(time.time() * 1_000_000) * 1000 + self._ext_seq)
+        pseudo_msg = {'chat': {'id': chat}, 'from': {'id': user}, 'message_id': 0}
+        job = self.store.add(ext_uid, pseudo_msg, url, clean_mode)
+        key = url_key(url)
+        cached_hit = self.store.cached(key, job['mode'], user)
+        if cached_hit and job['state'] == 'queued':
+            self.store.execute("UPDATE jobs SET state='running', status_message=0 WHERE id=?", (job['id'],))
+            ftask = asyncio.create_task(self._fast_replay(job, key, cached_hit))
+            self.active[job['id']] = ftask
+            log.info('Quick-Share (%s) cache fast-lane job=%s user=%s', source, job['id'], user)
+            return 202, {'ok': True, 'cached': True, 'job_id': job['id'], 'message': 'Уже в кеше, летит в Telegram ✓'}
+
+        status_msg_id = 0
+        try:
+            status = await self.tg.message(
+                chat, '<b>Ссылка принята</b>\nСейчас скачаю и отправлю сюда.',
+                reply_markup=buttons(job['id']),
+            )
+            status_msg_id = status['message_id']
+        except TelegramError as e:
+            log.warning('Quick-Share status bubble failed (%s): %s', e.code, e)
+        self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status_msg_id, job['id']))
+        self._queue_event.set()
+        log.info('Quick-Share (%s) queued job=%s user=%s', source, job['id'], user)
+        return 202, {'ok': True, 'cached': False, 'job_id': job['id'], 'message': 'Отправлено в Instasaver ✓'}
+
     async def _fast_replay(self, job, key: str, payload: dict) -> None:
         jid = job['id']
         t0 = time.monotonic()
@@ -329,10 +423,14 @@ class App:
                 log.warning('Job %s fast-lane cache replay rejected; queueing fresh download', jid)
                 self.store.forget(key, job['mode'])
                 try:
+                    reply_kw = (
+                        {'reply_parameters': {'message_id': job['message'], 'allow_sending_without_reply': True}}
+                        if job['message'] else {}
+                    )
                     status = await self.tg.message(
                         job['chat'], '<b>Ссылка принята</b>\nСейчас скачаю и отправлю сюда.',
-                        reply_parameters={'message_id': job['message'], 'allow_sending_without_reply': True},
                         reply_markup=buttons(jid),
+                        **reply_kw,
                     )
                     self.store.execute("UPDATE jobs SET state='queued', status_message=? WHERE id=?", (status['message_id'], jid))
                     self._queue_event.set()
@@ -369,10 +467,14 @@ class App:
         m = {'chat': {'id': source['chat']}, 'from': {'id': user}, 'message_id': source['message']}
         job = self.store.add(update_id, m, source['url'], 'audio')
         if not job['status_message']:
+            reply_kw = (
+                {'reply_parameters': {'message_id': source['message'], 'allow_sending_without_reply': True}}
+                if source['message'] else {}
+            )
             status = await self.tg.message(
                 source['chat'], '<b>Достаю звук</b>\nСейчас пришлю mp3.',
-                reply_parameters={'message_id': source['message'], 'allow_sending_without_reply': True},
                 reply_markup=buttons(job['id']),
+                **reply_kw,
             )
             self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
         self._queue_event.set()
@@ -414,7 +516,8 @@ class App:
             await self.tg.message(job['chat'], text)
         if job['status_message']:
             await self.tg.quiet('deleteMessage', chat_id=job['chat'], message_id=job['status_message'])
-        await self.tg.reaction(job['chat'], job['message'], '👍' if state == 'done' else '🤔' if state == 'failed' else '👌')
+        if job['message']:
+            await self.tg.reaction(job['chat'], job['message'], '👍' if state == 'done' else '🤔' if state == 'failed' else '👌')
         self.last_progress.pop(job['id'], None)
         self.progress_text.pop(job['id'], None)
 
@@ -847,11 +950,23 @@ class App:
         await self.tg.call('deleteWebhook', drop_pending_updates=False)
         await self.tg.call('setMyCommands', commands=[{'command': c, 'description': d} for c, d in [
             ('start', 'Скачать по ссылке'),
+            ('quick', 'Кнопка «Поделиться» (iPhone / Android)'),
             ('settings', 'Видео, оригинал, ZIP или звук'),
             ('status', 'Мои загрузки'),
             ('cancel', 'Отменить загрузки'),
             ('help', 'Как пользоваться'),
         ]])
+        if self.quick_port > 0:
+            qs = QuickServer(
+                self, host=self.quick_host, port=self.quick_port,
+                base_url=self.quick_base_url, bot_username=me['username'],
+            )
+            try:
+                await qs.start()
+                self.quick_server = qs
+            except OSError as e:
+                log.error('Quick-Share server failed to bind %s:%d (%s); continuing without it', self.quick_host, self.quick_port, e)
+                self.quick_server = None
         for sig in (signal.SIGTERM, signal.SIGINT):
             asyncio.get_running_loop().add_signal_handler(sig, self.stop.set)
         self._inbox_event.set()
@@ -865,6 +980,9 @@ class App:
         stop_task = asyncio.create_task(self.stop.wait())
         done, _ = await asyncio.wait([*tasks, stop_task], return_when=asyncio.FIRST_COMPLETED)
         self.stop.set()
+        if self.quick_server is not None:
+            await self.quick_server.close()
+            self.quick_server = None
         for t in tasks:
             t.cancel()
         for t in list(self.active.values()):
