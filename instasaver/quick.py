@@ -298,6 +298,33 @@ def _setup_html(token: str, base_url: str, bot_username: str) -> str:
       margin: 14px 0 0;
     }}
     .note strong {{ color: var(--ink); font-weight: 600; }}
+    .howto-title {{
+      font-size: var(--text-sm);
+      font-weight: 700;
+      color: var(--ink);
+      margin: 0 0 12px;
+    }}
+    .howto-list {{
+      margin: 0;
+      display: grid;
+      gap: 10px;
+    }}
+    .howto-row {{
+      display: grid;
+      gap: 2px;
+    }}
+    .howto-list dt {{
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink);
+    }}
+    .howto-list dd {{
+      margin: 0;
+      font-size: var(--text-sm);
+      line-height: 1.48;
+      color: var(--muted);
+    }}
+    .howto-list dd strong {{ color: var(--ink); font-weight: 600; }}
     .bookmarklet {{
       display: inline-flex;
       align-items: center;
@@ -424,7 +451,28 @@ def _setup_html(token: str, base_url: str, bot_username: str) -> str:
           </li>
         </ol>
         <div class="divider"></div>
-        <p class="note"><strong>Совет для iPhone:</strong> назначьте команду Instasaver на <strong>Action Button</strong> или двойное касание задней панели (Настройки / Универсальный доступ / Касание). Тогда можно сохранять даже скопированную ссылку в одно касание.</p>
+        <div class="howto">
+          <div class="howto-title">Как отправлять с iPhone</div>
+          <dl class="howto-list">
+            <div class="howto-row">
+              <dt>TikTok</dt>
+              <dd>Нажмите <strong>Поделиться</strong> (стрелка справа) → пролистайте ряд вправо до <strong>Ещё (⋯)</strong> → выберите <strong>Instasaver</strong>.</dd>
+            </div>
+            <div class="howto-row">
+              <dt>Instagram (Reels и посты)</dt>
+              <dd>Нажмите <strong>Поделиться</strong> (самолётик) → внизу выберите <strong>Поделиться</strong> (иконка со стрелкой вверх) → выберите <strong>Instasaver</strong>.</dd>
+            </div>
+            <div class="howto-row">
+              <dt>Закрепить наверху меню</dt>
+              <dd>В системном окне «Поделиться» пролистайте вниз → <strong>Изменить действия</strong> (Edit Actions) → нажмите <strong>+</strong> рядом с <strong>Instasaver</strong>.</dd>
+            </div>
+            <div class="howto-row">
+              <dt>Первый запуск</dt>
+              <dd>iOS один раз спросит разрешение на отправку: нажмите <strong>Всегда разрешать</strong> (Always Allow).</dd>
+            </div>
+          </dl>
+        </div>
+        <p class="note"><strong>Лайфхак:</strong> команду Instasaver можно повесить на <strong>Action Button</strong> или двойное касание задней панели (Настройки / Универсальный доступ / Касание). Тогда достаточно скопировать ссылку и нажать кнопку.</p>
       </div>
 
       <div id="panel-android" class="panel" role="tabpanel">
