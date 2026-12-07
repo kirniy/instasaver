@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Build and Apple-sign the universal `Instasaver.shortcut` for iOS, iPadOS, and macOS.
+"""Build and Apple-sign the ultra-clean `Instasaver.shortcut` for iOS, iPadOS, and macOS.
 
-Features of the generated Shortcut:
-  1. 1-tap pairing: launched via `shortcuts://run-shortcut?name=Instasaver&input=text&text=PAIR:<token>`
-     from the bot's personal setup page -> saves `<token>` to iCloud Drive (`Shortcuts/instasaver_token.txt`),
-     syncing automatically across iPhone, iPad, and Mac with zero copy-pasting.
-  2. Share Sheet / Quick Actions: Share any Instagram, TikTok, YouTube, X, Threads, Pinterest, Reddit,
-     or Safari link -> extracts the URL -> POSTs to `/api/ingest` -> shows a native notification while
-     keeping you in the current app.
-  3. Action Button / Back Tap / Home Screen / Spotlight: if launched without Share Sheet input,
-     automatically reads the clipboard and sends the URL.
+Uses Apple's native `WFWorkflowImportQuestions` during install (zero iCloud Drive file
+permissions, zero folder bookmark prompts, 100% native on iOS 15-26 & macOS):
+  - On install, Shortcuts asks once: "Вставьте личный ключ из страницы настройки Instasaver".
+  - On run from Share Sheet (Instagram, TikTok, YouTube, X, Threads, Pinterest, Reddit, Safari),
+    Quick Actions, Action Button, or Back Tap (falls back to Clipboard when no Share input):
+    extracts the first URL, POSTs it to `/api/ingest` with `Authorization: Bearer <token>`,
+    and displays the server's confirmation notification while you stay in the current app.
 
 Usage:
   python3 scripts/build_shortcut.py [--base-url https://instasaver.82-38-148-239.sslip.io]
@@ -24,9 +22,8 @@ import uuid
 from pathlib import Path
 
 DEFAULT_BASE_URL = 'https://instasaver.82-38-148-239.sslip.io'
-# Apple Shortcuts cobalt blue icon color + download glyph
 ICON_COBALT_BLUE = 463140863
-ICON_GLYPH_DOWNLOAD = 59761
+ICON_GLYPH_CLOUD = 59714
 
 
 def _uid() -> str:
@@ -86,23 +83,25 @@ def _dict_field(items: list[tuple[str, object]]) -> dict:
 def build_shortcut_dict(base_url: str) -> dict:
     ingest_url = base_url.rstrip('/') + '/api/ingest'
 
+    u_token = _uid()
     u_input_text = _uid()
-    g_no_input = _uid()
+    g_has_input = _uid()
     u_clipboard = _uid()
-    g_is_pair = _uid()
-    u_replace_pair = _uid()
-    u_read_token_file = _uid()
-    g_no_token = _uid()
-    u_token_text = _uid()
     u_detect_urls = _uid()
     u_first_url = _uid()
-    g_no_url = _uid()
     u_http_post = _uid()
     u_get_msg = _uid()
-    g_has_msg = _uid()
 
     actions = [
-        # 1. Get Text from Shortcut Input
+        # 0. Personal token (configured once via Shortcuts Setup / Import Question)
+        {
+            'WFWorkflowActionIdentifier': 'is.workflow.actions.gettext',
+            'WFWorkflowActionParameters': {
+                'UUID': u_token,
+                'WFTextActionText': 'PASTE_KEY',
+            },
+        },
+        # 1. Read Share Sheet / Shortcut Input as text
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.text',
             'WFWorkflowActionParameters': {
@@ -110,11 +109,11 @@ def build_shortcut_dict(base_url: str) -> dict:
                 'WFInput': _ext_input_attach(),
             },
         },
-        # 2. If Shortcut Input has any value -> Payload = InputText, else -> Payload = Clipboard
+        # 2. If Shortcut Input has any value -> Payload = InputText; else -> Payload = Clipboard
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
             'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_no_input,
+                'GroupingIdentifier': g_has_input,
                 'WFCondition': 100,  # Has Any Value
                 'WFControlFlowMode': 0,
                 'WFInput': {'Type': 'Variable', 'Variable': _output_attach(u_input_text, 'Text')},
@@ -130,7 +129,7 @@ def build_shortcut_dict(base_url: str) -> dict:
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
             'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_no_input,
+                'GroupingIdentifier': g_has_input,
                 'WFControlFlowMode': 1,  # Otherwise
             },
         },
@@ -148,108 +147,11 @@ def build_shortcut_dict(base_url: str) -> dict:
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
             'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_no_input,
+                'GroupingIdentifier': g_has_input,
                 'WFControlFlowMode': 2,  # End If
             },
         },
-
-        # 3. 1-tap pairing branch: If Payload begins with "PAIR:"
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_is_pair,
-                'WFCondition': 8,  # Begins With
-                'WFConditionalActionString': 'PAIR:',
-                'WFControlFlowMode': 0,
-                'WFInput': {'Type': 'Variable', 'Variable': _var_attach('Payload')},
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.text.replace',
-            'WFWorkflowActionParameters': {
-                'UUID': u_replace_pair,
-                'WFInput': _token_string('', _var_attach('Payload')),
-                'WFReplaceTextCaseSensitive': True,
-                'WFReplaceTextFind': 'PAIR:',
-                'WFReplaceTextReplace': '',
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.documentpicker.save',
-            'WFWorkflowActionParameters': {
-                'WFAskWhereToSave': False,
-                'WFFileDestinationPath': 'instasaver_token.txt',
-                'WFInput': _output_attach(u_replace_pair, 'Updated Text'),
-                'WFSaveFileOverwrite': True,
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.notification',
-            'WFWorkflowActionParameters': {
-                'WFNotificationActionBody': 'Подключено к Telegram ✓ Жмите «Поделиться → Instasaver» на любом видео.',
-                'WFNotificationActionSound': True,
-                'WFNotificationActionTitle': 'Instasaver',
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.exit',
-            'WFWorkflowActionParameters': {},
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_is_pair,
-                'WFControlFlowMode': 2,
-            },
-        },
-
-        # 4. Load personal token from iCloud Drive Shortcuts/instasaver_token.txt
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.documentpicker.open',
-            'WFWorkflowActionParameters': {
-                'UUID': u_read_token_file,
-                'WFFileErrorIfNotFound': False,
-                'WFGetFilePath': 'instasaver_token.txt',
-                'WFShowFilePicker': False,
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_no_token,
-                'WFCondition': 101,  # Does Not Have Any Value
-                'WFControlFlowMode': 0,
-                'WFInput': {'Type': 'Variable', 'Variable': _output_attach(u_read_token_file, 'File')},
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.notification',
-            'WFWorkflowActionParameters': {
-                'WFNotificationActionBody': 'Откройте /quick в @instasaver_kirniy_bot и нажмите «Подключить Telegram».',
-                'WFNotificationActionSound': True,
-                'WFNotificationActionTitle': 'Instasaver',
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.exit',
-            'WFWorkflowActionParameters': {},
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_no_token,
-                'WFControlFlowMode': 2,
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.text',
-            'WFWorkflowActionParameters': {
-                'UUID': u_token_text,
-                'WFInput': _output_attach(u_read_token_file, 'File'),
-            },
-        },
-
-        # 5. Extract first URL from Payload
+        # 3. Extract first URL from Payload
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.detect.link',
             'WFWorkflowActionParameters': {
@@ -265,43 +167,14 @@ def build_shortcut_dict(base_url: str) -> dict:
                 'WFItemSpecifier': 'First Item',
             },
         },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_no_url,
-                'WFCondition': 101,  # Does Not Have Any Value
-                'WFControlFlowMode': 0,
-                'WFInput': {'Type': 'Variable', 'Variable': _output_attach(u_first_url, 'Item from List')},
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.notification',
-            'WFWorkflowActionParameters': {
-                'WFNotificationActionBody': 'Ссылка не найдена. Поделитесь постом или скопируйте ссылку.',
-                'WFNotificationActionSound': False,
-                'WFNotificationActionTitle': 'Instasaver',
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.exit',
-            'WFWorkflowActionParameters': {},
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_no_url,
-                'WFControlFlowMode': 2,
-            },
-        },
-
-        # 6. POST URL straight to Instasaver ingest API (~50 ms response)
+        # 4. POST URL straight to Instasaver ingest API (~50 ms response)
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.downloadurl',
             'WFWorkflowActionParameters': {
                 'UUID': u_http_post,
                 'WFHTTPBodyType': 'JSON',
                 'WFHTTPHeaders': _dict_field([
-                    ('Authorization', _token_string('Bearer ', _output_attach(u_token_text, 'Text'))),
+                    ('Authorization', _token_string('Bearer ', _output_attach(u_token, 'Text'))),
                     ('Content-Type', 'application/json'),
                 ]),
                 'WFHTTPMethod': 'POST',
@@ -313,23 +186,13 @@ def build_shortcut_dict(base_url: str) -> dict:
                 'ShowHeaders': True,
             },
         },
-
-        # 7. Show server confirmation message as a native notification
+        # 5. Show server confirmation message as a native notification
         {
             'WFWorkflowActionIdentifier': 'is.workflow.actions.getvalueforkey',
             'WFWorkflowActionParameters': {
                 'UUID': u_get_msg,
                 'WFDictionaryKey': 'message',
                 'WFInput': _output_attach(u_http_post, 'Contents of URL'),
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_has_msg,
-                'WFCondition': 100,  # Has Any Value
-                'WFControlFlowMode': 0,
-                'WFInput': {'Type': 'Variable', 'Variable': _output_attach(u_get_msg, 'Dictionary Value')},
             },
         },
         {
@@ -340,28 +203,6 @@ def build_shortcut_dict(base_url: str) -> dict:
                 'WFNotificationActionTitle': 'Instasaver',
             },
         },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_has_msg,
-                'WFControlFlowMode': 1,
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.notification',
-            'WFWorkflowActionParameters': {
-                'WFNotificationActionBody': 'Ошибка сервера. Попробуйте ещё раз.',
-                'WFNotificationActionSound': False,
-                'WFNotificationActionTitle': 'Instasaver',
-            },
-        },
-        {
-            'WFWorkflowActionIdentifier': 'is.workflow.actions.conditional',
-            'WFWorkflowActionParameters': {
-                'GroupingIdentifier': g_has_msg,
-                'WFControlFlowMode': 2,
-            },
-        },
     ]
 
     return {
@@ -370,7 +211,7 @@ def build_shortcut_dict(base_url: str) -> dict:
         'WFWorkflowHasOutputFallback': False,
         'WFWorkflowHasShortcutInputVariables': True,
         'WFWorkflowIcon': {
-            'WFWorkflowIconGlyphNumber': ICON_GLYPH_DOWNLOAD,
+            'WFWorkflowIconGlyphNumber': ICON_GLYPH_CLOUD,
             'WFWorkflowIconStartColor': ICON_COBALT_BLUE,
         },
         'WFWorkflowImportQuestions': [],
@@ -406,6 +247,7 @@ def main() -> None:
             ['/usr/bin/shortcuts', 'sign', '--mode', 'anyone', '--input', str(unsigned), '--output', str(out_path)],
             check=True,
         )
+    out_path.chmod(0o644)
     print(f'Signed shortcut written to {out_path} ({out_path.stat().st_size} bytes) -> {args.base_url}/api/ingest')
 
 

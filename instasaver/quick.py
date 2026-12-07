@@ -20,7 +20,7 @@ log = logging.getLogger('instasaver.quick')
 ASSETS_DIR = Path(__file__).resolve().parent.parent / 'assets'
 ICONS_DIR = ASSETS_DIR / 'icons'
 SHORTCUT_FILE = ASSETS_DIR / 'Instasaver.shortcut'
-DEFAULT_ICLOUD_SHORTCUT_URL = 'https://www.icloud.com/shortcuts/989c83c3891e46b8b7f4a11358d51597'
+DEFAULT_ICLOUD_SHORTCUT_URL = 'https://www.icloud.com/shortcuts/1b34f4656f0c4562a211543252c5c023'
 
 _ALLOWED_ICONS = {
     'favicon.png',
@@ -409,17 +409,17 @@ def _setup_html(token: str, base_url: str, bot_username: str) -> str:
           <li class="step">
             <div class="step-num">1</div>
             <div>
-              <h2>Добавьте команду Instasaver</h2>
-              <p>Официально подписанная команда для iPhone, iPad и Mac. Откроется приложение «Команды»: нажмите «Добавить команду», затем вернитесь сюда для шага 2.</p>
-              <a class="btn-primary" href="{html.escape(import_url)}">Добавить в «Команды»</a>
+              <h2>Скопируйте ваш личный ключ</h2>
+              <p>Одно нажатие. Он понадобится один раз при установке команды, после чего команда синхронизируется на iPhone, iPad и Mac.</p>
+              <button type="button" id="copyTokenBtn" class="btn-primary">Скопировать личный ключ</button>
             </div>
           </li>
           <li class="step">
             <div class="step-num">2</div>
             <div>
-              <h2>Привяжите ваш Telegram в одно касание</h2>
-              <p>Команда сама сохранит личный ключ в iCloud Drive и сразу заработает на iPhone, iPad и Mac без копирования текста.</p>
-              <a class="btn-secondary" href="{html.escape(pair_url)}">Подключить мой Telegram</a>
+              <h2>Добавьте команду Instasaver</h2>
+              <p>Откроется Apple «Команды»: нажмите «Настроить команду», вставьте ключ и нажмите «Добавить».</p>
+              <a class="btn-secondary" href="{html.escape(import_url)}">Добавить в «Команды»</a>
             </div>
           </li>
         </ol>
@@ -501,6 +501,27 @@ def _setup_html(token: str, base_url: str, bot_username: str) -> str:
 
     if (/Telegram/i.test(ua)) {{
       document.getElementById('webviewHint').style.display = 'block';
+    }}
+
+    // 1-tap personal token copy for Apple Shortcut install question
+    const copyBtn = document.getElementById('copyTokenBtn');
+    if (copyBtn) {{
+      copyBtn.addEventListener('click', async () => {{
+        try {{
+          await navigator.clipboard.writeText(TOKEN);
+        }} catch (_) {{
+          const ta = document.createElement('textarea');
+          ta.value = TOKEN;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }}
+        copyBtn.textContent = 'Ключ скопирован ✓ Теперь шаг 2';
+        copyBtn.style.background = 'var(--ok)';
+      }});
     }}
 
     // Android PWA install registration

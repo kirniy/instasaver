@@ -82,7 +82,7 @@ async def test_quick_share_end_to_end(tmp_path, monkeypatch):
                 assert r.headers.get('Cache-Control') == 'no-store'
                 assert r.headers.get('X-Frame-Options') == 'DENY'
                 html_text = await r.text()
-                assert 'shortcuts://run-shortcut?name=Instasaver' in html_text
+                assert 'copyTokenBtn' in html_text
                 assert 'https://www.icloud.com/shortcuts/' in html_text
                 assert f'/manifest/{tok}.webmanifest' in html_text
                 assert '—' not in html_text  # zero em-dashes
@@ -185,9 +185,9 @@ def test_build_shortcut_structure():
     assert 'ActionExtension' in wf['WFWorkflowTypes']
     actions = wf['WFWorkflowActions']
     ids = [a['WFWorkflowActionIdentifier'] for a in actions]
-    assert 'is.workflow.actions.documentpicker.save' in ids
-    assert 'is.workflow.actions.documentpicker.open' in ids
+    assert 'is.workflow.actions.gettext' in ids
     assert 'is.workflow.actions.downloadurl' in ids
+    assert 'is.workflow.actions.documentpicker.save' not in ids
     dl_action = next(a for a in actions if a['WFWorkflowActionIdentifier'] == 'is.workflow.actions.downloadurl')
     assert dl_action['WFWorkflowActionParameters']['WFURL'] == 'https://instasaver.example/api/ingest'
     assert dl_action['WFWorkflowActionParameters']['WFHTTPMethod'] == 'POST'
