@@ -1023,15 +1023,43 @@ async def fetch_media_turbo(
 
         # 3. Warm in-process yt-dlp 2026.12.6 (smart cookie strategy + Circuit Breaker)
         healthy_cookies = cookies if COOKIE_HEALTH.is_healthy(cookies) else None
-        # YouTube on datacenter IP gets 33 formats with healthy owner cookies; all other sites try anonymous first!
-        if is_yt and healthy_cookies is not None:
-            cookie_plan: list[Optional[Path]] = [healthy_cookies, None]
-        elif healthy_cookies is not None:
-            cookie_plan = [None, healthy_cookies]
+        # YouTube on datacenter IP: try anonymous web_embedded first (bypasses datacenter bot-check
+        # and delivers up to 1080p avc1 HLS), cascading to healthy cookies / android_vr if embedding
+        # is disabled or age-gated. All other sites try anonymous first, then cookies.
+        if is_yt:
+            yt_plan: list[tuple[Optional[Path], Optional[list[str]], str]] = [
+                (None, ['web_embedded'], 'ytdlp_web_embedded'),
+            ]
+            if healthy_cookies is not None:
+                yt_plan.append((healthy_cookies, None, 'ytdlp_inproc'))
+            yt_plan.append((None, None, 'ytdlp_inproc'))
+            yt_plan.append((None, ['android_vr'], 'ytdlp_android_vr'))
+            last_err: Optional[DownloadError] = None
+            for idx, (jar, clients, eng_name) in enumerate(yt_plan):
+                try:
+                    files, thumb, ext_s, dl_s = await _ytdlp_inproc(
+                        work_url, folder, proxy, active_pool, progress, jar,
+                        cancel_event=cancel_event, yt_clients=clients,
+                    )
+                    return FetchResult(
+                        files=files, engine=eng_name, private=bool(jar), resolved_url=work_url,
+                        extract_s=ext_s, download_s=dl_s, thumb_path=thumb,
+                    )
+                except DownloadError as exc:
+                    last_err = exc
+                    msg = str(exc).lower()
+                    if any(k in msg for k in ('большой', 'эфир', 'много запросов', 'удалена', 'не найдена')):
+                        raise
+                    if idx < len(yt_plan) - 1:
+                        await progress('Пробую другим способом…')
+            raise last_err or DownloadError('Не получилось скачать видео с YouTube. Попробуйте позже.')
+
+        if healthy_cookies is not None:
+            cookie_plan: list[Optional[Path]] = [None, healthy_cookies]
         else:
             cookie_plan = [None]
 
-        last_err: Optional[DownloadError] = None
+        last_err = None
         for idx, jar in enumerate(cookie_plan):
             try:
                 files, thumb, ext_s, dl_s = await _ytdlp_inproc(
@@ -1045,21 +1073,8 @@ async def fetch_media_turbo(
                 last_err = exc
                 if 'большой' in str(exc) or 'эфир' in str(exc):
                     raise
-                # Fallback for anonymous YouTube if default web/EJS hits bot-check: retry android_vr
-                if jar is None and is_yt:
-                    try:
-                        files, thumb, ext_s, dl_s = await _ytdlp_inproc(
-                            work_url, folder, proxy, active_pool, progress, None,
-                            cancel_event=cancel_event, yt_clients=['android_vr'],
-                        )
-                        return FetchResult(
-                            files=files, engine='ytdlp_android_vr', private=False, resolved_url=work_url,
-                            extract_s=ext_s, download_s=dl_s, thumb_path=thumb,
-                        )
-                    except DownloadError as exc_yt:
-                        last_err = exc_yt
                 # Retry anonymous with Chrome impersonate once before burning cookies
-                elif jar is None and not is_ig:
+                if jar is None and not is_ig:
                     try:
                         files, thumb, ext_s, dl_s = await _ytdlp_inproc(
                             work_url, folder, proxy, active_pool, progress, None,
