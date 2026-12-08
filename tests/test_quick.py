@@ -46,7 +46,7 @@ async def test_quick_share_end_to_end(tmp_path, monkeypatch):
     )
 
     # 2. Spin up embedded QuickServer on ephemeral localhost port
-    srv = QuickServer(app, host='127.0.0.1', port=0, base_url='https://instasaver.example', bot_username='instasaver_kirniy_bot')
+    srv = QuickServer(app, host='127.0.0.1', port=0, base_url='https://instasaver.example', bot_username='instasaver_tg_bot')
     await srv.start()
     port = srv._site._server.sockets[0].getsockname()[1]
     base = f'http://127.0.0.1:{port}'

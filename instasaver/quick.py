@@ -57,7 +57,7 @@ def _js_safe(val: object) -> str:
 
 def _setup_html(token: str, base_url: str, bot_username: str) -> str:
     tok_js = _js_safe(token)
-    bot_user = bot_username.lstrip('@') or 'instasaver_kirniy_bot'
+    bot_user = bot_username.lstrip('@') or 'instasaver_tg_bot'
     bot_link = f'https://t.me/{html.escape(bot_user)}'
     pair_url = f'shortcuts://run-shortcut?name=Instasaver&input=text&text={quote("PAIR:" + token, safe="")}'
     import_url = os.getenv('SHORTCUT_ICLOUD_URL', DEFAULT_ICLOUD_SHORTCUT_URL).strip() or DEFAULT_ICLOUD_SHORTCUT_URL
@@ -628,7 +628,7 @@ def _share_html(token: str, raw_shared: str, popup: bool, bot_username: str) -> 
     tok_js = _js_safe(token)
     raw_js = _js_safe(raw_shared)
     popup_js = 'true' if popup else 'false'
-    bot_user = bot_username.lstrip('@') or 'instasaver_kirniy_bot'
+    bot_user = bot_username.lstrip('@') or 'instasaver_tg_bot'
     bot_link = f'https://t.me/{html.escape(bot_user)}'
     return f"""<!doctype html>
 <html lang="ru">
@@ -759,7 +759,7 @@ class QuickServer:
     """Lightweight aiohttp.web server embedded in the Instasaver event loop."""
 
     def __init__(self, app_instance, *, host: str = '127.0.0.1', port: int = 8093,
-                 base_url: str = '', bot_username: str = 'instasaver_kirniy_bot') -> None:
+                 base_url: str = '', bot_username: str = 'instasaver_tg_bot') -> None:
         self.bot = app_instance
         self.host = host
         self.port = port

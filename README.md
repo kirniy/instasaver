@@ -1,6 +1,6 @@
 # Instasaver
 
-Russian Telegram downloader, deployed at [@instasaver_kirniy_bot](https://t.me/instasaver_kirniy_bot).
+Russian Telegram downloader, deployed at [@instasaver_tg_bot](https://t.me/instasaver_tg_bot).
 
 Send a link. Media arrives **clean, with no caption**, so it forwards without junk:
 
