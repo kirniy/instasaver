@@ -34,6 +34,7 @@ from .extractors import (
 from .fast_dl import MAX_BYTES, download_many_fast, download_url_fast, fetch_thumbnail_fast
 from .mp4fast import fast_probe_mp4
 from .net import HttpPool, validate_url
+from .yamusic import is_yamusic_host
 
 log = logging.getLogger('instasaver.media')
 
@@ -233,6 +234,7 @@ def cookie_path(url: str, secrets: str | Path) -> Optional[Path]:
         'instagram': ('instagram.com', 'instagr.am'),
         'tiktok': ('tiktok.com',),
         'twitter': ('x.com', 'twitter.com'),
+        'yandex': ('yandex.ru', 'yandex.com', 'yandex.by', 'yandex.net'),
     }.items():
         if any(host == d or host.endswith('.' + d) for d in domains):
             p = Path(secrets) / (site + '.txt')
@@ -981,6 +983,27 @@ async def fetch_media_turbo(
         is_th = host in ('threads.net', 'threads.com')
         is_gallery_host = any(host == d or host.endswith('.' + d) for d in _GALLERY_SITES)
 
+        # 0.5 Yandex Music native engine (signed file-info requires an RU exit)
+        if is_yamusic_host(work_url):
+            from . import yamusic
+            cookie_text = ''
+            if cookies is not None and Path(cookies).is_file():
+                cookie_text = Path(cookies).read_text(errors='replace').strip()
+            ym_proxy = os.getenv('YANDEX_MUSIC_PROXY', '').strip()
+            if not ym_proxy:
+                raise DownloadError('Выгрузка Яндекс Музыки ещё не настроена на сервере.')
+            try:
+                return await yamusic.download_yamusic(
+                    work_url, folder, pool=active_pool, cookies=cookie_text or None,
+                    proxy=ym_proxy, progress=progress, cancel_event=cancel_event,
+                    host=os.getenv('YANDEX_MUSIC_API_HOST', '').strip() or yamusic.API_HOST,
+                    scheme=os.getenv('YANDEX_MUSIC_API_SCHEME', 'https').strip() or 'https',
+                )
+            except yamusic.YandexMusicError as e:
+                raise DownloadError(str(e)) from e
+            except asyncio.CancelledError:
+                raise
+
         # Reject bare Instagram profiles immediately with clear guidance
         if is_ig and not parse_instagram_shortcode(work_url) and not re.match(r'^/(?:stories|share)/', u.path):
             raise DownloadError('Пришлите ссылку на конкретную публикацию, а не профиль.')
@@ -1171,6 +1194,7 @@ def _site(url):
         'twitter': ('x.com', 'twitter.com', 'fxtwitter.com', 'vxtwitter.com', 'fixupx.com'),
         'youtube': ('youtube.com', 'youtu.be'),
         'threads': ('threads.net', 'threads.com'),
+        'yandexmusic': ('music.yandex.ru', 'music.yandex.com', 'music.yandex.by', 'music.yandex.kz', 'music.yandex.uz'),
     }.items():
         if any(host == d or host.endswith('.' + d) for d in domains):
             return site

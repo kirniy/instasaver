@@ -41,11 +41,13 @@ MODES = {'video': 'Видео', 'document': 'Оригинал', 'zip': 'ZIP', 'a
 WELCOME = (
     '<b>Instasaver</b>\n\n'
     'Пришлите ссылку, а я пришлю сам файл. Без подписей и мусора, чтобы его было удобно пересылать.\n\n'
-    'Instagram / TikTok / YouTube / X / Threads / Pinterest / Reddit / VK и ещё сотни сайтов\n\n'
+    'Instagram / TikTok / YouTube / X / Threads / Pinterest / Reddit / VK / Яндекс Музыка и ещё сотни сайтов\n\n'
     '<b>Что приходит</b>\n'
     'Чистое видео или фото, альбомом, если в посте карусель.\n'
     'Оригинал файла, названный по автору и посту.\n'
     'Отдельная карточка: автор, подпись, лайки, кнопка «Звук».\n\n'
+    '<b>Яндекс Музыка</b>: ссылка на трек, альбом или плейлист — пришлю mp3.\n'
+    'Поиск по названию: /music <запрос>.\n\n'
     'Повторная ссылка приходит мгновенно.\n\n'
     '<b>Формат по умолчанию</b>: /settings\n'
     '<b>Видео</b> смотреть в чате, <b>Оригинал</b> файлом, <b>ZIP</b> архивом, <b>Звук</b> mp3.\n\n'
@@ -181,6 +183,20 @@ def links(message):
         if e['type'] == 'text_link':
             urls.append(e['url'])
     return list(dict.fromkeys(x.rstrip('.,;!?)]»') for x in urls))
+
+
+def is_yamusic_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or '').lower().removeprefix('www.')
+    return bool(re.fullmatch(r'music\.yandex\.(ru|com|by|kz|uz|tm|az|ge|am|md)', host))
+
+
+def _ym_album_id(t: dict) -> str:
+    albums = t.get('albums') or []
+    return str((albums[0].get('id') if albums else '') or '')
+
+
+def _ym_track_title(t: dict) -> str:
+    return str(t.get('title') or t.get('normalization') or 'Без названия')
 
 
 def buttons(job=None):
@@ -380,6 +396,9 @@ class App:
                 await self.cancel(int(data[7:]), user)
             elif data.startswith('audio:') and data[6:].isdigit():
                 await self.audio(int(data[6:]), user, u['update_id'])
+            elif data.startswith('ym:') and len(data.split(':')) == 3 and all(x.isdigit() for x in data[3:].split(':')):
+                chat = (c.get('message') or {}).get('chat', {}).get('id', user)
+                await self.ymusic_pick(user, chat, data[3:], u['update_id'])
             elif data == 'quick:open':
                 await self.send_quick_menu(user, user)
             elif data == 'quick:reset':
@@ -438,6 +457,10 @@ class App:
             arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ''
             await self.cmd_ad(chat, user, arg)
             return
+        if command in ('/music', '/музыка'):
+            arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ''
+            await self.cmd_music(chat, user, arg)
+            return
         if command == '/settings':
             await self.tg.message(chat, f'Формат по умолчанию: <b>{MODES[self.store.mode(user)]}</b>.', reply_markup=buttons())
             return
@@ -482,7 +505,7 @@ class App:
             except ValueError as e:
                 await self.tg.message(chat, html.escape(str(e)))
                 continue
-            job = self.store.add(u['update_id'], m, url)
+            job = self.store.add(u['update_id'], m, url, 'audio' if is_yamusic_url(url) else None)
             # Cache-hit fast-lane: replay instantly without waiting behind active downloads!
             # status_message=0 is NOT NULL (so restart recovery can claim it) yet falsy in Python.
             key = url_key(url)
@@ -688,6 +711,73 @@ class App:
                 source['chat'], '<b>Достаю звук</b>\nСейчас пришлю mp3.',
                 reply_markup=buttons(job['id']),
                 **reply_kw,
+            )
+            self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
+        self._queue_event.set()
+
+    async def cmd_music(self, chat, user, query: str) -> None:
+        """`/music <запрос>`: search Yandex Music and offer tracks as buttons."""
+        text = (query or '').strip()
+        if len(text) < 3:
+            await self.tg.message(
+                chat,
+                'Напиши запрос, например: <code>/music The Oceans The Storm</code>',
+            )
+            return
+        if not os.getenv('YANDEX_MUSIC_PROXY'):
+            await self.tg.message(chat, 'Поиск Яндекс Музыки ещё не настроен на сервере.')
+            return
+        import aiohttp
+        from . import yamusic
+        cookies = None
+        if user == self.owner:
+            p = None
+            with contextlib.suppress(Exception):
+                p = cookie_path('https://music.yandex.ru/', self.secrets)
+            if p and p.is_file():
+                cookies = p.read_text(errors='replace').strip()
+        await self.tg.message(chat, f'Ищу в Яндекс Музыке: <b>{html.escape(text[:80])}</b>')
+        try:
+            async with aiohttp.ClientSession() as session:
+                client = yamusic.YandexMusicClient(
+                    session, proxy=os.getenv('YANDEX_MUSIC_PROXY') or None, cookies=cookies)
+                tracks = await client.search(text)
+        except aiohttp.ClientResponseError as e:
+            await self.tg.message(chat, yamusic._api_error_text(e.status))
+            return
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            await self.tg.message(chat, 'Яндекс Музыка не отвечает. Попробуй позже.')
+            return
+        tracks = [
+            t for t in tracks[:5]
+            if t.get('id') and _ym_album_id(t).isdigit()
+        ]
+        if not tracks:
+            await self.tg.message(chat, 'Ничего не нашлось. Попробуй сформулировать иначе.')
+            return
+        e = html.escape
+        lines = []
+        keyboard = []
+        for i, t in enumerate(tracks, 1):
+            artists = ', '.join(a.get('name') or '' for a in t.get('artists') or [] if a.get('name')) or '—'
+            dur = clock((t.get('durationMs') or 0) // 1000)
+            lines.append(f'{i}. <b>{e(_ym_track_title(t))}</b> — {e(artists)} · {dur}')
+            keyboard.append([{'text': f'{i}. ' + _ym_track_title(t)[:38], 'callback_data': f"ym:{t['id']}:{_ym_album_id(t)}"}])
+        await self.tg.message(
+            chat,
+            '<b>Яндекс Музыка</b>\n' + '\n'.join(lines) + '\n\nВыбери трек — пришлю mp3.',
+            reply_markup={'inline_keyboard': keyboard},
+        )
+
+    async def ymusic_pick(self, user: int, chat: int, ids: str, update_id: int) -> None:
+        track_id, album_id = ids.split(':', 1)
+        url = f'https://music.yandex.ru/album/{album_id}/track/{track_id}'
+        m = {'chat': {'id': chat}, 'from': {'id': user}, 'message_id': 0}
+        job = self.store.add(update_id, m, url, 'audio')
+        if not job['status_message']:
+            status = await self.tg.message(
+                chat, '<b>Ссылка принята</b>\nСейчас скачаю и отправлю сюда.',
+                reply_markup=buttons(job['id']),
             )
             self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
         self._queue_event.set()
@@ -915,20 +1005,36 @@ class App:
             t_upload = 0.0
 
             if job['mode'] == 'audio':
-                source = next((f for f in files if f.suffix.lower() not in IMAGES), None)
-                if not source:
+                sources = [f for f in files if f.suffix.lower() not in IMAGES]
+                if not sources:
                     raise DownloadError('В этой публикации только фото, звука нет.')
-                await self.progress(job, 'Вытаскиваю звук…', True)
-                track = await extract_audio(source, folder, stem, info)
-                prep_s = time.monotonic() - t_prep
-                t_upload = time.monotonic()
-                await self.progress(job, 'Отправляю звук…', True)
-                await self.send_once(
-                    job, track.name, 'audio', track, ctx=ctx,
-                    title=(info['track'] or info['title'] or stem)[:64],
-                    performer=(info['artist'] or info['name'] or info['creator'] or '')[:64],
-                    **({'duration': info['duration']} if info['duration'] else {}),
-                )
+                if len(sources) == 1:
+                    source = sources[0]
+                    if source.suffix.lower() in ('.mp3', '.flac', '.m4a', '.ogg', '.opus', '.wav'):
+                        track = source
+                    else:
+                        await self.progress(job, 'Вытаскиваю звук…', True)
+                        track = await extract_audio(source, folder, stem, info)
+                    prep_s = time.monotonic() - t_prep
+                    t_upload = time.monotonic()
+                    await self.progress(job, 'Отправляю звук…', True)
+                    await self.send_once(
+                        job, track.name, 'audio', track, ctx=ctx,
+                        title=(info['track'] or info['title'] or stem)[:64],
+                        performer=(info['artist'] or info['name'] or info['creator'] or '')[:64],
+                        **({'duration': info['duration']} if info['duration'] else {}),
+                    )
+                else:
+                    prep_s = time.monotonic() - t_prep
+                    t_upload = time.monotonic()
+                    await self.progress(job, f'Отправляю {len(sources)} треков…', True)
+                    for f in sources:
+                        t_name, _, t_artist = f.stem.partition(' - ')
+                        await self.send_once(
+                            job, f.name, 'audio', f, ctx=ctx,
+                            title=(t_name or stem)[:64],
+                            performer=(t_artist or info['artist'] or info['creator'] or '')[:64],
+                        )
             elif job['mode'] == 'zip' or (job['mode'] == 'document' and len(files) > 1):
                 await self.progress(job, 'Собираю ZIP…', True)
                 archive = folder / (stem + '.zip')
@@ -1181,6 +1287,7 @@ class App:
         await self.tg.call('setMyCommands', commands=[{'command': c, 'description': d} for c, d in [
             ('start', 'Скачать по ссылке'),
             ('quick', 'Кнопка «Поделиться» (iPhone / Android)'),
+            ('music', 'Найти трек в Яндекс Музыке'),
             ('settings', 'Видео, оригинал, ZIP или звук'),
             ('status', 'Мои загрузки'),
             ('cancel', 'Отменить загрузки'),

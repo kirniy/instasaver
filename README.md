@@ -39,6 +39,16 @@ ssh frankfurt2 'systemctl restart instasaver'
 
 Both worker and API restart automatically on failure/reboot. A worker restart resumes queued/running jobs and skips files whose successful Telegram delivery was checkpointed. An upload with an ambiguous network result is not blindly retried: the bot asks the user to check the chat first. There is still a small unavoidable crash window between Telegram accepting a send and SQLite recording it; exactly-once delivery across the two services is not claimed.
 
+## Yandex Music
+
+Native engine (`instasaver/yamusic.py`), no yt-dlp: parse track/album/playlist links, `/music <запрос>` search, HMAC-signed `get-file-info`, then the signed CDN stream (works from any region).
+
+- Sign: `base64(HMAC-SHA256(player.secretKey.web, ts+trackId+quality+codecs_joined+transport))[:-1]`; secret extracted from the music.yandex.ru web bundle (`7tvSmFbyf5hJnIHhCimDDD`, v4.1808).
+- The API host `api.music.yandex.ru` is geo-restricted (403/451 from DE): all API calls go through `YANDEX_MUSIC_PROXY` (RU exit). The old `p93jhgh689SBReK6ghtw62` key used by many third-party downloaders is dead (403).
+- Anonymous sessions only get a ~30 s `smart_preview`; a logged-in Yandex cookie (no Plus required) yields the full 192 kbps mp3. Cookie file: `secrets/cookies/yandex.txt` (owner-only, same flow as other sites). Without cookies the bot explains this instead of sending a fragment.
+- Tracks are tagged with ID3v2 (title/artist/album/year/number/cover). Albums and playlists deliver up to 10 tracks; unavailable tracks are skipped and reported in the card metadata.
+- Tunnels on frankfurt2: `ymusic-tunnel.service` (SSH `-L 18091` to Selectel Moscow) → `ya-connect-proxy.service` (CONNECT-only proxy, port 18090, RU exit).
+
 ## Local development
 
 Requires Python 3.12+, FFmpeg/ffprobe, Node 20+ (YouTube JS challenge solver), and uv.
@@ -62,6 +72,7 @@ Environment variables:
 | `ALLOWED_USER_IDS` | Optional comma-separated allowlist; empty permits public downloads for everyone |
 | `MAX_CONCURRENT_JOBS` | Concurrent download workers (default `3`, range `1–6`) |
 | `PREVIEW_ALLOW_HEVC` | Set `1` (default) to stream-copy 8-bit `yuv420p` SDR HEVC (`hvc1`) without CPU re-encoding; set `0` to force H.264 transcode |
+| `YANDEX_MUSIC_PROXY` | HTTP CONNECT proxy with a **Russian exit** for Yandex Music API calls (signed `get-file-info` is RU-geo-restricted; CDN stream URLs work from any region). On frankfurt2: `http://127.0.0.1:18091`, an SSH tunnel (`ymusic-tunnel.service`) to `ya-connect-proxy.service` on the Selectel Moscow box (`185.31.167.201:18090`) |
 
 Only the owner can use the imported Chrome cookies. Other users always download anonymously. Public Instagram, X/Twitter, Threads, and TikTok photo posts use fast zero-cookie native extractors first; other sites use in-process `yt-dlp` (with a per-cookie-file circuit breaker that skips expired cookies automatically and recovers as soon as a fresh file is uploaded) and `gallery-dl` fallback.
 
