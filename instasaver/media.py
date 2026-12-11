@@ -1147,7 +1147,8 @@ async def fetch_media_turbo(
         # 6. Paywall/article text resolver (ladder -> FlareSolverr -> freedium -> r.jina.ai)
         if paywall.looks_like_article(work_url) and paywall.paywall_services_configured():
             try:
-                return await paywall.resolve_article(work_url, folder, progress=progress, cancel_event=cancel_event)
+                return await paywall.resolve_article(work_url, folder, progress=progress,
+                                                     cancel_event=cancel_event)
             except (paywall.PaywallError, DownloadError) as e:
                 raise DownloadError(str(e)) from e
             except asyncio.CancelledError:

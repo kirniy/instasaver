@@ -1,10 +1,10 @@
-"""Paywall/article text resolver (Dec 2026): ladder -> FlareSolverr -> freedium -> r.jina.ai.
+"""Paywall/article text resolver (Dec 2026): ladder -> FlareSolverr -> r.jina.ai.
 
 When the media engines cannot deliver anything from a link (news articles behind
 paywalls or JS challenges), this resolver fetches the readable article text through
 self-hosted helpers and the bot sends it as a text card.
 
-- LADDER_URL      self-hosted ladder (12ft.io-style rules proxy), e.g. http://127.0.0.1:18092
+- LADDER_URL       self-hosted ladder (12ft.io-style rules proxy), e.g. http://127.0.0.1:18092
 - FLARESOLVERR_URL FlareSolverr browser API for Cloudflare pages, e.g. http://127.0.0.1:18093/v1
 """
 from __future__ import annotations
@@ -247,18 +247,6 @@ async def _via_flaresolverr(session: aiohttp.ClientSession, url: str) -> Optiona
     return None
 
 
-async def _via_freedium(session: aiohttp.ClientSession, url: str) -> Optional[str]:
-    try:
-        status, body = await _get(
-            session, 'https://freedium.cfd/' + url,
-            headers={'User-Agent': UA, 'Accept': 'text/html'}, timeout=25)
-        if status == 200 and len(body) > 4000 and not _looks_blocked(body) and not _looks_dead(body):
-            return body
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-        pass
-    return None
-
-
 async def _via_jina(session: aiohttp.ClientSession, url: str) -> Optional[str]:
     try:
         status, body = await _get(
@@ -303,7 +291,6 @@ async def resolve_article(
         sources.append(('ladder', _via_ladder))
     if fs:
         sources.append(('flaresolverr', _via_flaresolverr))
-    sources.append(('freedium', _via_freedium))
     sources.append(('jina', _via_jina))
 
     async with aiohttp.ClientSession(auto_decompress=True) as session:

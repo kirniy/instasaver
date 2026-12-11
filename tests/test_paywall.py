@@ -116,17 +116,6 @@ def _mock_sources(pw_server, monkeypatch):
     monkeypatch.setenv('LADDER_URL', f'http://127.0.0.1:{port}/ladder')
     monkeypatch.setenv('FLARESOLVERR_URL', f'http://127.0.0.1:{port}/flaresolverr/v1')
 
-    async def freedium_mock(session, url):
-        if state.get('freedium') == 'fail':
-            return None
-        async with session.get(f'http://127.0.0.1:{port}/freedium/{url}', ssl=False,
-                               timeout=aiohttp.ClientTimeout(total=10)) as r:
-            if r.status == 200:
-                body = await r.text()
-                if len(body) > 4000:
-                    return body
-        return None
-
     async def jina_mock(session, url):
         if state.get('jina') == 'fail':
             return None
@@ -136,7 +125,8 @@ def _mock_sources(pw_server, monkeypatch):
                 return await r.text()
         return None
 
-    monkeypatch.setattr(paywall, '_via_freedium', freedium_mock)
+    monkeypatch.setattr(paywall, '_via_jina', jina_mock)
+
     monkeypatch.setattr(paywall, '_via_jina', jina_mock)
 
 
