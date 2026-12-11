@@ -73,6 +73,16 @@ Environment variables:
 | `MAX_CONCURRENT_JOBS` | Concurrent download workers (default `3`, range `1–6`) |
 | `PREVIEW_ALLOW_HEVC` | Set `1` (default) to stream-copy 8-bit `yuv420p` SDR HEVC (`hvc1`) without CPU re-encoding; set `0` to force H.264 transcode |
 | `YANDEX_MUSIC_PROXY` | HTTP CONNECT proxy with a **Russian exit** for Yandex Music API calls (signed `get-file-info` is RU-geo-restricted; CDN stream URLs work from any region). On frankfurt2: `http://127.0.0.1:18091`, an SSH tunnel (`ymusic-tunnel.service`) to `ya-connect-proxy.service` on the Selectel Moscow box (`185.31.167.201:18090`) |
+| `LADDER_URL` | Self-hosted [ladder](https://github.com/everywall/ladder) paywall proxy (12ft.io-style rules). On frankfurt2: `ladder.service` on `http://127.0.0.1:18092` with `/opt/ladder/rules` + custom `rules/custom/instasaver.yaml` (`useFlareSolverr: true` for JS-challenge domains) |
+| `FLARESOLVERR_URL` | FlareSolverr (`/v1`) browser API for Cloudflare-fronted pages. On frankfurt2: docker container `flaresolverr` on `http://127.0.0.1:18093` |
+
+## Article text (paywall)
+
+When no media engine can play a link and the URL looks like an article, the bot resolves
+readable text through a cascade: ladder -> FlareSolverr -> r.jina.ai, then sends it as
+chunked messages (`instasaver/paywall.py`). Cloudflare sites work via FlareSolverr cookies;
+DataDome sites (e.g. economist.com) escalate to image captchas for datacenter IPs and are
+reported honestly as unsupported.
 
 Only the owner can use the imported Chrome cookies. Other users always download anonymously. Public Instagram, X/Twitter, Threads, and TikTok photo posts use fast zero-cookie native extractors first; other sites use in-process `yt-dlp` (with a per-cookie-file circuit breaker that skips expired cookies automatically and recovers as soon as a fresh file is uploaded) and `gallery-dl` fallback.
 
