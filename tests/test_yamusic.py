@@ -60,6 +60,22 @@ def _silent_mp3():
 MP3 = _silent_mp3()
 
 
+def _id3_len(data: bytes) -> int:
+    return 10 + ((data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9])
+
+
+def _audio_of(data: bytes) -> bytes:
+    return data[_id3_len(data):] if data.startswith(b'ID3') else data
+
+
+def _strip_id3(data: bytes) -> bytes:
+    return _audio_of(data)
+
+
+# Yandex CDN mp3s arrive headerless; tag writing must create the tag from scratch
+MP3_RAW = _strip_id3(MP3)
+
+
 def _track_payload(t):
     return dict(t, albums=[dict(t['albums'][0])])
 
@@ -112,7 +128,7 @@ def make_server(state):
         }})
 
     async def stream(request):
-        body = MP3
+        body = MP3_RAW  # headerless, exactly like the Yandex CDN
         rng = request.headers.get('Range', '')
         m = re.fullmatch(r'bytes=(\d+)-(\d+)', rng)
         if m:
@@ -410,14 +426,6 @@ async def test_fetch_media_turbo_requires_proxy_env(tmp_path, monkeypatch):
         await pool.close()
 
 
-def _id3_len(data: bytes) -> int:
-    return 10 + ((data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9])
-
-
-def _audio_of(data: bytes) -> bytes:
-    return data[_id3_len(data):] if data.startswith(b'ID3') else data
-
-
 @pytest.mark.asyncio
 async def test_tracks_meta_resolves_via_albums_in_order(tmp_path, ym_server):
     """Live GET /tracks 400s anonymously; metadata must come from albums/with-tracks."""
@@ -433,14 +441,15 @@ async def test_tracks_meta_resolves_via_albums_in_order(tmp_path, ym_server):
         await pool.close()
 
 
-def test_write_tags_id3(tmp_path):
+def test_write_tags_id3_on_headerless_file(tmp_path):
     f = tmp_path / 'track.mp3'
-    f.write_bytes(MP3)
+    f.write_bytes(MP3_RAW)
+    assert not f.read_bytes().startswith(b'ID3')
     write_tags(f, _track_payload(TRACK), b'\xff\xd8\xff\xd9')
     from mutagen.id3 import ID3
     body = f.read_bytes()
     assert body.startswith(b'ID3')
-    assert _audio_of(body) == _audio_of(MP3)  # audio frames intact after retag
+    assert _audio_of(body) == MP3_RAW  # audio frames intact after tagging
     tags = ID3(f)
     assert tags['TIT2'].text[0] == 'The Storm'
     assert tags['TPE1'].text[0] == 'The Oceans'

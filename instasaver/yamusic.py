@@ -237,9 +237,11 @@ def _track_album(t: dict) -> dict:
 def write_tags(path: Path, track: dict, cover: Optional[bytes]) -> None:
     """ID3v2.3 tags (title/artist/album/year/track number/cover). Never raises."""
     try:
-        from mutagen.id3 import ID3, APIC, TDRC, TIT2, TLAN, TPE1, TALB, TRCK, TYER
-        from mutagen.mp3 import MP3
-        tags = ID3(path)
+        from mutagen.id3 import ID3, ID3NoHeaderError, APIC, TDRC, TIT2, TPE1, TALB, TRCK, TYER
+        try:
+            tags = ID3(path)
+        except ID3NoHeaderError:
+            tags = ID3()  # Yandex streams carry no ID3 header; build one from scratch
         tags['TIT2'] = TIT2(encoding=3, text=_track_title(track)[:200])
         if _track_artists(track):
             tags['TPE1'] = TPE1(encoding=3, text=_track_artists(track)[:200])
