@@ -206,6 +206,12 @@ def test_sign_recipe_matches_web_client():
     assert _sign(ts, track, quality, codecs, transport) == expected
 
 
+def test_cookie_header_parses_netscape_file():
+    raw = '# Netscape HTTP Cookie File\n# comment\n\n.yandex.ru\tTRUE\t/\tTRUE\t1799999999\tL\tsupersecret\nmusic.yandex.ru\tFALSE\t/\tFALSE\t0\tcsrf_token\tabc123\n'
+    assert yamusic.cookie_header(raw) == 'L=supersecret; csrf_token=abc123'
+    assert yamusic.cookie_header('L=x; y=1') == 'L=x; y=1'
+
+
 def test_cover_url_upscale():
     u = cover_url('avatars.yandex.net/get-music-content/x/%%', 800)
     assert u == 'https://avatars.yandex.net/get-music-content/x/800x800'
@@ -410,6 +416,21 @@ def _id3_len(data: bytes) -> int:
 
 def _audio_of(data: bytes) -> bytes:
     return data[_id3_len(data):] if data.startswith(b'ID3') else data
+
+
+@pytest.mark.asyncio
+async def test_tracks_meta_resolves_via_albums_in_order(tmp_path, ym_server):
+    """Live GET /tracks 400s anonymously; metadata must come from albums/with-tracks."""
+    pool = _pool()
+    try:
+        client = YandexMusicClient(pool.aio, cookies='L=abc',
+                                   host=f'127.0.0.1:{ym_server[1]}', scheme='http')
+        meta = await client.tracks_meta([
+            '151528465:42147466', '151528463:42147466', '151528465:42147466'])
+        assert [t['realId'] for t in meta] == ['151528465', '151528463']  # order kept, dupes dropped
+        assert meta[1]['title'] == 'The Storm' and meta[1]['albums'][0]['id'] == 42147466
+    finally:
+        await pool.close()
 
 
 def test_write_tags_id3(tmp_path):

@@ -79,6 +79,22 @@ def cover_url(uri: str, size: int = 800) -> str:
     return uri.replace('music-avatars.music.yandex.net', 'avatars.yandex.net')
 
 
+def cookie_header(text: str) -> str:
+    """Netscape cookie file (or a raw Cookie header) -> single header value."""
+    text = (text or '').strip()
+    if '\n' not in text and '\t' not in text:
+        return text
+    parts = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        fields = line.split('\t')
+        if len(fields) >= 7:
+            parts.append(f'{fields[5]}={fields[6]}')
+    return '; '.join(parts)
+
+
 def _sign(ts: int, track_id: str, quality: str, codecs: str, transport: str) -> str:
     msg = f'{ts}{track_id}{quality}{codecs.replace(",", "")}{transport}'
     return base64.b64encode(hmac.new(SECRET_KEY.encode(), msg.encode(), hashlib.sha256).digest()).decode()[:-1]
@@ -91,7 +107,7 @@ class YandexMusicClient:
                  host: str = API_HOST, scheme: str = 'https') -> None:
         self.session = session
         self.proxy = proxy
-        self.cookies = cookies
+        self.cookies = cookie_header(cookies) if cookies else None
         self.host = host
         self.scheme = scheme
 
@@ -153,9 +169,37 @@ class YandexMusicClient:
         return {'playlist': {**r, **inner}, 'ids': ids}
 
     async def tracks_meta(self, ids: list[str]) -> list[dict]:
-        res = await self._api('tracks', {'ids': ','.join(ids), 'withAlbums': 'true'})
-        r = res.get('result')
-        return list(r if isinstance(r, list) else (r or {}).get('result') or [])
+        """Resolve composite track ids to full track dicts.
+
+        The anonymous GET /tracks endpoint rejects every param shape (400 validate),
+        so metadata comes from albums/{aid}/with-tracks, whose volumes[] embed tracks.
+        """
+        want: dict[str, str] = {}
+        for composite in ids:
+            tid, _, aid = composite.partition(':')
+            if tid and aid:
+                want.setdefault(tid, aid)
+        by_composite: dict[str, dict] = {}
+        for aid in dict.fromkeys(want.values()):
+            info = await self.album(aid)
+            by_id = {str(t.get('realId') or t.get('id') or ''): t for t in info['tracks']}
+            for tid, mapped_aid in want.items():
+                if mapped_aid != aid:
+                    continue
+                t = by_id.get(tid)
+                if t is None:
+                    t = {'id': tid, 'realId': tid, 'title': '', 'artists': [],
+                         'albums': [dict(info['album'], trackPosition={'volume': 1, 'index': 0})]}
+                by_composite[f'{tid}:{aid}'] = t
+        out: list[dict] = []
+        seen: set[str] = set()
+        for composite in ids:
+            tid, _, aid = composite.partition(':')
+            key = f'{tid}:{aid}'
+            if key in by_composite and key not in seen:
+                seen.add(key)
+                out.append(by_composite[key])
+        return out
 
     async def file_info(self, track_id: str, quality: str = 'lossless') -> dict:
         ts = int(time.time())
