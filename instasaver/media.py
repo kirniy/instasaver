@@ -35,6 +35,7 @@ from .fast_dl import MAX_BYTES, download_many_fast, download_url_fast, fetch_thu
 from .mp4fast import fast_probe_mp4
 from .net import HttpPool, validate_url
 from .yamusic import is_yamusic_host
+from . import paywall
 
 log = logging.getLogger('instasaver.media')
 
@@ -1142,6 +1143,17 @@ async def fetch_media_turbo(
                     )
                 except DownloadError as g_err:
                     last_err = g_err
+
+        # 6. Paywall/article text resolver (ladder -> FlareSolverr -> freedium -> r.jina.ai)
+        if paywall.looks_like_article(work_url) and paywall.paywall_services_configured():
+            try:
+                return await paywall.resolve_article(work_url, folder, progress=progress, cancel_event=cancel_event)
+            except paywall.PaywallError as e:
+                raise DownloadError(str(e)) from e
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # resolver must never mask the original engine error
+                log.info('paywall resolver failed for %s (%s)', (urlsplit(work_url).hostname or '?'), type(e).__name__)
 
         raise last_err or DownloadError('Не получилось скачать материал с этой площадки. Проверьте ссылку и попробуйте ещё раз.')
     finally:

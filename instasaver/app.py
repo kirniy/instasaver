@@ -58,6 +58,7 @@ SEND = {
     'document': ('sendDocument', 'document'),
     'photo': ('sendPhoto', 'photo'),
     'audio': ('sendAudio', 'audio'),
+    'text': ('sendMessage', 'text'),
 }
 IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic')
 TRACKING_PREFIXES = ('utm_',)
@@ -164,9 +165,45 @@ def card_parts(info, caption, url, limit=3500):
     return parts
 
 
-def card_buttons(job, info):
+def split_text(text: str, limit: int = 4096) -> list[str]:
+    """Telegram-safe chunks: split on paragraphs, then lines, then hard cut."""
+    pieces: list[str] = []
+    for para in text.split('\n\n'):
+        para = para.strip()
+        if not para:
+            continue
+        while len(para) > limit:
+            head, sep, rest = para.partition('\n')
+            if sep:
+                pieces.append(head)
+                para = rest.strip()
+            else:
+                pieces.append(para[:limit])
+                para = para[limit:].lstrip()
+        if para:
+            pieces.append(para)
+    chunks: list[str] = []
+    cur = ''
+    for p in pieces:
+        joiner = '\n\n' if cur else ''
+        if len(cur) + len(joiner) + len(p) <= limit:
+            cur += joiner + p
+        else:
+            if cur:
+                chunks.append(cur)
+                cur = ''
+            while len(p) > limit:  # oversized single line: hard cut
+                chunks.append(p[:limit])
+                p = p[limit:]
+            cur = p
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def card_buttons(job, info, *, show_audio: bool = True):
     row = [{'text': 'Открыть пост', 'url': job['url']}]
-    if job['mode'] != 'audio':
+    if show_audio and job['mode'] != 'audio':
         row.append({'text': 'Звук mp3', 'callback_data': f'audio:{job["id"]}', 'style': 'primary'})
     return {'inline_keyboard': [row]}
 
@@ -841,8 +878,8 @@ class App:
         self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)', (job['id'], item, kind, file_id, result['message_id']))
         if ctx is not None:
             ctx.sent_ids.append(result['message_id'])
-        if file_id:
-            entry = [kind, file_id, {k: v for k, v in extra.items() if k in ('width', 'height', 'duration', 'supports_streaming', 'title', 'performer')}]
+        if file_id or kind == 'text':
+            entry = [kind, (str(path) if kind == 'text' else file_id), {k: v for k, v in extra.items() if k in ('width', 'height', 'duration', 'supports_streaming', 'title', 'performer')}]
             if ctx is not None:
                 ctx.delivery.append(entry)
             else:
@@ -864,6 +901,29 @@ class App:
             if ctx is not None:
                 ctx.delivery.append(entry)
 
+    async def send_article(self, job, path: Path, info, *, ctx: Optional[_JobCtx] = None) -> None:
+        """Deliver resolved article text as readable messages (cached via 'text' items)."""
+        raw = path.read_text(encoding='utf-8', errors='replace')
+        raw = re.sub(r'^#\s+[^\n]*\n+', '', raw)
+        if len(raw) > 60_000:
+            raw = raw[:60_000].rsplit('\n', 1)[0] + '\n\n… продолжение в исходной статье.'
+        chunks = split_text(raw, 3500)
+        e = html.escape
+        head = f'<b><a href="{e(str(job["url"]), quote=True)}">{e((info.get("title") or "Статья")[:200], quote=False)}</a></b>'
+        meta_bits = ' · '.join(x for x in (
+            (info.get('creator') or '')[:60],
+            (info.get('date') or '')[:20],
+        ) if x)
+        if meta_bits:
+            head += f'\n{e(meta_bits, quote=False)}'
+        first = (head + '\n\n' + chunks[0])[:4090]
+        parts = [first] + chunks[1:]
+        for i, part in enumerate(parts):
+            await self.send_once(
+                job, f'article:{i}', 'text', part, ctx=ctx,
+                parse_mode='HTML', link_preview_options={'is_disabled': True},
+            )
+
     async def send_text(self, job, key, text, *, ctx: Optional[_JobCtx] = None, **extra):
         if self.store.db.execute('SELECT 1 FROM sent WHERE job=? AND item=? AND kind=?', (job['id'], key, 'text')).fetchone():
             if ctx is not None:
@@ -875,11 +935,11 @@ class App:
         )
         self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)', (job['id'], key, 'text', '', result['message_id']))
 
-    async def send_card(self, job, info, parts, *, ctx: Optional[_JobCtx] = None):
+    async def send_card(self, job, info, parts, *, ctx: Optional[_JobCtx] = None, show_audio: bool = True):
         for i, part in enumerate(parts):
             await self.send_text(
                 job, 'card' if i == 0 else f'caption:{i}', part, ctx=ctx,
-                **({'reply_markup': card_buttons(job, info)} if i == 0 else {}),
+                **({'reply_markup': card_buttons(job, info, show_audio=show_audio)} if i == 0 else {}),
             )
 
     async def replay(self, job, payload) -> list[int]:
@@ -1003,6 +1063,25 @@ class App:
             t_prep = time.monotonic()
             prep_s = 0.0
             t_upload = 0.0
+
+            if res.engine == 'paywall':
+                # Article text: deliver as readable messages instead of a file
+                await self.progress(job, 'Отправляю текст статьи…', True)
+                await self.send_article(job, files[0], info, ctx=ctx)
+                parts = card_parts(info, '', job['url'])
+                await self.send_card(job, info, parts, ctx=ctx, show_audio=False)
+                upload_s = time.monotonic() - t_prep
+                if not ctx.partial and ctx.delivery:
+                    payload = {'items': ctx.delivery, 'card': parts, 'info': info}
+                    self.store.remember(key, job['mode'], job['user'], private, payload)
+                    if resolved_key and resolved_key != key:
+                        self.store.remember(resolved_key, job['mode'], job['user'], private, payload)
+                await self.finish(job, None, 'done')
+                took = time.monotonic() - t_job
+                self._record_done(job, sent_ids=ctx.sent_ids, took=took, cached=False, site=info.get('site'))
+                log.info('Job %s done engine=paywall chars=%d total=%.2fs', jid, len(files[0].read_bytes()), took)
+                shutil.rmtree(folder, ignore_errors=True)
+                return
 
             if job['mode'] == 'audio':
                 sources = [f for f in files if f.suffix.lower() not in IMAGES]
