@@ -792,7 +792,7 @@ async def playback(path, folder, stem=None, *, prefetched_thumb: Optional[Path] 
         # Case 2: FAST REMUX! Needs +faststart and/or hev1->hvc1 tag (~20 ms, zero re-encode!)
         if is_h264_ok or is_hevc_ok:
             target = folder / 'preview' / ((stem or 'Для просмотра') + '.mp4')
-            target.parent.mkdir(exist_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
             remux = [
                 'ffmpeg', '-nostdin', '-v', 'error', '-y',
                 '-protocol_whitelist', 'file,pipe', '-format_whitelist', SAFE_FORMATS,
@@ -827,7 +827,7 @@ async def playback(path, folder, stem=None, *, prefetched_thumb: Optional[Path] 
     simple_hevc = allow_hevc and base_simple and s.get('codec_name') == 'hevc' and s.get('codec_tag_string') == 'hvc1'
 
     target = folder / 'preview' / ((stem or 'Для просмотра') + '.mp4')
-    target.parent.mkdir(exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
     thumb = (
         prefetched_thumb
         if prefetched_thumb is not None and prefetched_thumb.is_file() and prefetched_thumb.stat().st_size < 200_000
@@ -899,7 +899,7 @@ async def gallery(url, folder, proxy, progress, cookies=None):
             raise DownloadError('Пришлите ссылку на конкретную публикацию, а не профиль.')
     dest = Path(folder) / 'gallery'
     shutil.rmtree(dest, ignore_errors=True)
-    dest.mkdir(exist_ok=True)
+    dest.mkdir(parents=True, exist_ok=True)
     args = [
         sys.executable, '-m', 'gallery_dl', '--config-ignore', '--no-colors', '--proxy', proxy,
         '--http-timeout', '20', '--retries', '2', '--range', '1-21', '--directory', str(dest),
@@ -1148,7 +1148,7 @@ async def fetch_media_turbo(
         if paywall.looks_like_article(work_url) and paywall.paywall_services_configured():
             try:
                 return await paywall.resolve_article(work_url, folder, progress=progress, cancel_event=cancel_event)
-            except paywall.PaywallError as e:
+            except (paywall.PaywallError, DownloadError) as e:
                 raise DownloadError(str(e)) from e
             except asyncio.CancelledError:
                 raise
@@ -1339,7 +1339,7 @@ def rename_files(files, stem):
 
 async def extract_audio(path, folder, stem, info=None):
     target = Path(folder) / 'audio' / (stem + '.mp3')
-    target.parent.mkdir(exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
     meta = []
     if info:
         for key, value in (

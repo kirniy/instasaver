@@ -220,7 +220,7 @@ async def test_resolve_article_falls_back_to_flaresolverr(tmp_path, pw_server):
 @pytest.mark.asyncio
 async def test_resolve_article_all_sources_fail(tmp_path, pw_server):
     pw_server[0].update(ladder='fail', fs='fail', freedium='fail', jina='fail')
-    with pytest.raises(DownloadError, match='пейволл'):
+    with pytest.raises(DownloadError, match='антиботом'):
         await resolve_article('https://example.com/some/article-page', tmp_path)
 
 

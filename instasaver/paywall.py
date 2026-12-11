@@ -326,8 +326,8 @@ async def resolve_article(
 
         if not page:
             raise DownloadError(
-                'Не удалось снять пейволл: сайт закрыт антиботом, а зеркало не ответило. '
-                'Попробуйте ссылку на текст (archive.ph) позже.')
+                'Сайт закрыт антиботом (не Cloudflare), и зеркала не ответили. '
+                'Попробуйте ссылку на зеркало, например archive.ph/<ссылка>, позже.')
 
         if extract_markdown:
             title, paras = _markdown_from_jina(page)
