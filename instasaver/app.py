@@ -3,6 +3,7 @@ import contextlib
 import html
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+from . import botstat, growth_feed
 from .cleanup import cleanup_jobs
 from .media import (
     MAX_BYTES,
@@ -31,7 +33,7 @@ from .media import (
 )
 from .net import HttpPool, start_proxy, validate_url
 from .quick import QuickServer
-from .store import Store
+from .store import Store, _url_host
 from .telegram import Telegram, TelegramError, rich_html
 
 log = logging.getLogger('instasaver')
@@ -68,6 +70,7 @@ TRACKING_EXACT = {
 class _JobCtx:
     partial: bool = False
     delivery: list = field(default_factory=list)
+    sent_ids: list = field(default_factory=list)
 
 
 def url_key(url: str) -> str:
@@ -195,15 +198,19 @@ class App:
         self.root.mkdir(parents=True, exist_ok=True)
         self.secrets = os.getenv('SECRETS_DIR', 'secrets')
         self.owner = int(os.environ['OWNER_ID'])
+        self.admin_ids = sorted({self.owner, *(int(x) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip())})
         self.allowed = {int(x) for x in os.getenv('ALLOWED_USER_IDS', '').split(',') if x.strip()}
         self.max_workers = max(1, min(6, int(os.getenv('MAX_CONCURRENT_JOBS', '3'))))
         self.quick_base_url = os.getenv('QUICK_BASE_URL', 'https://instasaver.82-38-148-239.sslip.io').rstrip('/')
         self.quick_host = os.getenv('QUICK_HOST', '127.0.0.1')
         self.quick_port = int(os.getenv('QUICK_PORT', '8093'))
         self.quick_server: Optional[QuickServer] = None
+        self._bot_username: str = ''
         self._ext_seq = 0
         self.store = Store(self.root / 'state.sqlite3')
         self.tg = Telegram(os.environ['BOT_TOKEN'], os.getenv('BOT_API_URL', 'http://127.0.0.1:8081'))
+        self.feed = growth_feed.GrowthFeed(self.tg, self.store, self.admin_ids)
+        self.feed.load()
         self.proxy_server = None
         self.proxy = ''
         self.pool: Optional[HttpPool] = None
@@ -221,6 +228,135 @@ class App:
         # Kept for backwards compatibility with any direct unit test access
         self.partial = False
         self.delivery: list = []
+
+    def _is_admin(self, uid: int) -> bool:
+        return uid in self.admin_ids
+
+    @staticmethod
+    def _user_meta(m: dict) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        f = m.get('from') or {}
+        uname = f.get('username')
+        first = (f.get('first_name') or '').strip()
+        last = (f.get('last_name') or '').strip()
+        full = (f'{first} {last}'.strip()) or None
+        lang = (f.get('language_code') or '')[:8] or None
+        return uname, full, lang
+
+    @staticmethod
+    def _parse_start_payload(text: str) -> tuple[Optional[int], Optional[str]]:
+        parts = text.split(None, 1)
+        payload = parts[1].strip() if len(parts) > 1 else ''
+        referrer, source = None, None
+        for part in payload.split('__'):
+            if part.startswith('ref_') and part[4:].isdigit():
+                referrer = int(part[4:])
+            elif part.startswith('src_'):
+                source = part[4:][:32]
+            elif part:
+                source = part[:32]
+        if referrer and not source:
+            source = 'ref'
+        return referrer, source
+
+    async def cmd_stats(self, chat: int, user: int) -> None:
+        if not self._is_admin(user):
+            return
+        s = self.store.stats()
+        f7 = self.store.funnel(7)
+        src = self.store.source_counts(30)
+        dl_dir = self.root / 'downloads'
+        disk = await asyncio.to_thread(
+            lambda: sum(p.stat().st_size for p in dl_dir.rglob('*') if p.is_file()) if dl_dir.exists() else 0
+        )
+        timing_lines = []
+        for title, hours in (('сутки', 24), ('7д', 24 * 7)):
+            vals = sorted(self.store.timings(hours))
+            if vals:
+                med = vals[len(vals) // 2]
+                p95 = vals[min(len(vals) - 1, int(len(vals) * 0.95))]
+                timing_lines.append(f'{title} | {len(vals)} шт: медиана {med:.1f}с, p95 {p95:.1f}с')
+        conv = lambda a, b: f'{(a / b * 100):.0f}%' if b else '-'
+        queued = self.store.db.execute("SELECT count(*) FROM jobs WHERE state='queued'").fetchone()[0]
+        lines = [
+            '<b>📊 Instasaver</b>',
+            f"Пользователей: <b>{s['users']}</b> (+{s['users_24h']} за сутки)",
+            f"Скачали хоть раз: {s['activated']} | активны 7д: {s['active_7d']} | Quick-Share: {s['quick_users']}",
+            f"Скачиваний: <b>{s['downloads']}</b> (+{s['downloads_24h']} за сутки, ошибок 24ч: {s['failed_24h']})",
+            f"Рефералы: {s['referred']}",
+            '',
+            '<b>Воронка 7д</b>',
+            f"старт {f7['started']} -> 1+ {f7['first']} ({conv(f7['first'], f7['started'])}) -> "
+            f"2+ {f7['second']} ({conv(f7['second'], f7['first'])}) -> 5+ {f7['five']}",
+            f"по рефке: {f7['referred']}",
+            '',
+            '<b>Источники 30д</b> (старты / скачали)',
+            *[f'- {html.escape(name)}: {n} / {act}' for name, n, act in src],
+        ]
+        if s['sites']:
+            lines += ['', '<b>Площадки 7д</b>: ' + ', '.join(f'{html.escape(k)} {v}' for k, v in s['sites'])]
+        if s['modes']:
+            lines += ['<b>Форматы 7д</b>: ' + ', '.join(f'{MODES.get(k, k)} {v}' for k, v in s['modes'])]
+        lines += [
+            '',
+            f'Воркеры: {len(self.active)}/{self.max_workers}, очередь {queued} | диск {disk / 1e6:.0f} МБ',
+        ]
+        if timing_lines:
+            lines += ['', '<b>Скорость скачивания</b> (без кэша)', *timing_lines]
+        bs = botstat.format_lines(await botstat.fetch(self._bot_username))
+        if bs:
+            lines += ['', *bs]
+        await self.tg.call(
+            'sendMessage', chat_id=chat, text='\n'.join(lines),
+            parse_mode='HTML', link_preview_options={'is_disabled': True},
+        )
+
+    async def cmd_feed(self, chat: int, user: int, arg: str) -> None:
+        if not self._is_admin(user):
+            return
+        arg = ' '.join(arg.strip().lower().split())
+        if arg in growth_feed.MODES:
+            self.feed.set_mode(arg)
+        elif arg in {'media on', 'media off'}:
+            self.feed.set_media(arg.endswith('on'))
+        elif arg in {'today', 'yesterday', 'сегодня', 'вчера'}:
+            day = growth_feed._day_start_msk(time.time())
+            if arg in {'yesterday', 'вчера'}:
+                day -= 86400
+            await self.tg.call(
+                'sendMessage', chat_id=chat, text=self.feed.digest_text(day),
+                parse_mode='HTML', link_preview_options={'is_disabled': True},
+            )
+            return
+        mode = self.feed.mode()
+        text = (
+            f"Лента новых юзеров: <b>{mode}</b> | пересылка скачиваний: <b>{'вкл' if self.feed._media else 'выкл'}</b>\n"
+            'all - каждый новый и каждый заход по ссылке (пачкой раз в минуту) + сводка в 10:00\n'
+            'digest - только сводка в 10:00 | off - ничего\n'
+            '/feed media on|off - пересылать все ссылки, файлы и ошибки\n'
+            '/feed today | /feed yesterday - сводка сейчас'
+        )
+        await self.tg.call('sendMessage', chat_id=chat, text=text, parse_mode='HTML')
+
+    async def cmd_ad(self, chat: int, user: int, arg: str) -> None:
+        if not self._is_admin(user):
+            return
+        parts = arg.split()
+        if len(parts) == 2:
+            try:
+                rub = float(parts[1].replace(',', '.'))
+                if not math.isfinite(rub):
+                    raise ValueError('non-finite')
+            except ValueError:
+                await self.tg.call('sendMessage', chat_id=chat, text='/ad <метка> <рубли> (или 0 чтобы убрать)')
+                return
+            self.feed.set_cost(parts[0][:32], rub if rub > 0 else None)
+        elif parts:
+            await self.tg.call('sendMessage', chat_id=chat, text='/ad <метка> <рубли> (или 0 чтобы убрать)')
+            return
+        costs = self.feed.costs()
+        lines = growth_feed.format_costs(self.store.source_window_new(0, time.time()), costs)
+        body = '<b>Реклама</b>\n' + ('\n'.join(lines) if lines else 'расходов нет: /ad cat_ytg 5000')
+        await self.tg.call('sendMessage', chat_id=chat, text=body, parse_mode='HTML')
 
     def _spawn_bg(self, coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -268,8 +404,39 @@ class App:
             return
         text = m.get('text', '').strip()
         command = text.split()[0].split('@')[0] if text else ''
-        if command in ('/start', '/help'):
+        uname, full_name, lang = self._user_meta(m)
+        if command == '/start':
+            referrer, source = self._parse_start_payload(text)
+            if referrer == user:
+                referrer = None
+            _, created = self.store.ensure_user(
+                user, username=uname, name=full_name, lang=lang, source=source, referrer=referrer,
+            )
+            if created:
+                self.store.record_event(user, 'start', source=source, ref=referrer)
+                self.feed.new_user(user, username=uname, name=full_name, lang=lang, source=source, ref=referrer)
+            elif source:
+                self.store.record_event(user, 'entry', source=source)
+                self.feed.returned(user, username=uname, name=full_name, source=source)
             await self.tg.message(chat, WELCOME)
+            return
+        _, created = self.store.ensure_user(user, username=uname, name=full_name, lang=lang)
+        if created:
+            self.store.record_event(user, 'start', source='organic')
+            self.feed.new_user(user, username=uname, name=full_name, lang=lang, source='organic')
+        if command == '/help':
+            await self.tg.message(chat, WELCOME)
+            return
+        if command == '/stats':
+            await self.cmd_stats(chat, user)
+            return
+        if command == '/feed':
+            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ''
+            await self.cmd_feed(chat, user, arg)
+            return
+        if command == '/ad':
+            arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ''
+            await self.cmd_ad(chat, user, arg)
             return
         if command == '/settings':
             await self.tg.message(chat, f'Формат по умолчанию: <b>{MODES[self.store.mode(user)]}</b>.', reply_markup=buttons())
@@ -308,6 +475,7 @@ class App:
         if recent >= 60:
             await self.tg.message(chat, 'За час уже принято 60 ссылок. Попробуйте позже.')
             return
+        self.feed.mirror_in(chat_id=chat, message_id=m['message_id'], uid=user, username=uname, name=full_name)
         for url in urls:
             try:
                 validate_url(url)
@@ -388,6 +556,11 @@ class App:
         ext_uid = -(int(time.time() * 1_000_000) * 1000 + self._ext_seq)
         pseudo_msg = {'chat': {'id': chat}, 'from': {'id': user}, 'message_id': 0}
         job = self.store.add(ext_uid, pseudo_msg, url, clean_mode)
+        u_row = self.store.get_user(user) or {}
+        self.feed.mirror_in(
+            chat_id=chat, message_id=0, uid=user,
+            username=u_row.get('username'), name=u_row.get('name'), url=url, via=source,
+        )
         key = url_key(url)
         cached_hit = self.store.cached(key, job['mode'], user)
         if cached_hit and job['state'] == 'queued':
@@ -411,13 +584,52 @@ class App:
         log.info('Quick-Share (%s) queued job=%s user=%s', source, job['id'], user)
         return 202, {'ok': True, 'cached': False, 'job_id': job['id'], 'message': 'Отправлено в Instasaver ✓'}
 
+    def _record_done(self, job, *, sent_ids: list[int], took: float, cached: bool, site: Optional[str] = None) -> None:
+        try:
+            via = 'quick' if not job['message'] else 'tg'
+            site_name = site or _url_host(job['url'])
+            u_row = self.store.touch_download(job['user'], site=site_name, mode=job['mode'], cached=cached, took=took, via=via)
+            self.feed.mirror_out(
+                job['user'],
+                job['chat'],
+                sent_ids,
+                src_key=(job['chat'], job['message']) if job['message'] else None,
+                info={
+                    'username': u_row.get('username'),
+                    'name': u_row.get('name'),
+                    'total': u_row.get('downloads'),
+                    'created_at': u_row.get('created_at'),
+                    'source': u_row.get('source'),
+                    'site': site_name,
+                    'mode': MODES.get(job['mode'], job['mode']),
+                    'took': took,
+                    'cached': cached,
+                    'via': via,
+                },
+            )
+        except Exception as exc:
+            log.warning('Stats/feed record_done failed: %s', type(exc).__name__)
+
+    def _record_fail(self, job, reason: str) -> None:
+        try:
+            self.store.record_event(job['user'], 'fail', error=reason[:200])
+            self.feed.mirror_fail(
+                job['user'],
+                src_key=(job['chat'], job['message']) if job['message'] else None,
+                reason=reason,
+            )
+        except Exception as exc:
+            log.warning('Stats/feed record_fail failed: %s', type(exc).__name__)
+
     async def _fast_replay(self, job, key: str, payload: dict) -> None:
         jid = job['id']
         t0 = time.monotonic()
         try:
-            await self.replay(job, payload)
+            sent_ids = await self.replay(job, payload)
             await self.finish(job, None, 'done')
-            log.info('Job %s cache fast-lane done in %.2fs', jid, time.monotonic() - t0)
+            took = time.monotonic() - t0
+            self._record_done(job, sent_ids=sent_ids, took=took, cached=True, site=(payload.get('info') or {}).get('site'))
+            log.info('Job %s cache fast-lane done in %.2fs', jid, took)
         except TelegramError as e:
             if e.code == 400:
                 log.warning('Job %s fast-lane cache replay rejected; queueing fresh download', jid)
@@ -440,6 +652,7 @@ class App:
             else:
                 log.warning('Job %s fast-lane failed (%s): %s', jid, e.code, e)
                 self.store.execute("UPDATE jobs SET state='failed', error=? WHERE id=?", (str(e), jid))
+                self._record_fail(job, str(e))
                 with contextlib.suppress(TelegramError):
                     await self.finish(job, html.escape(str(e)), 'failed')
         except asyncio.CancelledError:
@@ -536,6 +749,8 @@ class App:
         fids = file_ids(result)
         file_id = fids[0] if fids else ''
         self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)', (job['id'], item, kind, file_id, result['message_id']))
+        if ctx is not None:
+            ctx.sent_ids.append(result['message_id'])
         if file_id:
             entry = [kind, file_id, {k: v for k, v in extra.items() if k in ('width', 'height', 'duration', 'supports_streaming', 'title', 'performer')}]
             if ctx is not None:
@@ -552,6 +767,8 @@ class App:
         result = await self.tg.call('sendMediaGroup', chat_id=job['chat'], media=media)
         ids = [file_ids(m)[0] if file_ids(m) else '' for m in result]
         self.store.execute('INSERT OR REPLACE INTO sent VALUES(?,?,?,?,?)', (job['id'], key, 'album', json.dumps(ids), result[0]['message_id']))
+        if ctx is not None:
+            ctx.sent_ids.append(result[0]['message_id'])
         if all(ids):
             entry = ['album', [{'type': m['type'], 'media': i} for m, i in zip(media, ids)], {}]
             if ctx is not None:
@@ -575,14 +792,19 @@ class App:
                 **({'reply_markup': card_buttons(job, info)} if i == 0 else {}),
             )
 
-    async def replay(self, job, payload):
+    async def replay(self, job, payload) -> list[int]:
         """Resend a cached delivery by file_id: instant, no download."""
+        sent_ids: list[int] = []
         for kind, ref, extra in payload['items']:
             if kind == 'album':
-                await self.tg.call('sendMediaGroup', chat_id=job['chat'], media=ref)
+                res = await self.tg.call('sendMediaGroup', chat_id=job['chat'], media=ref)
+                if isinstance(res, list) and res and isinstance(res[0], dict) and res[0].get('message_id'):
+                    sent_ids.append(res[0]['message_id'])
             else:
                 method, field_name = SEND[kind]
-                await self.tg.call(method, chat_id=job['chat'], **{field_name: ref}, **extra)
+                res = await self.tg.call(method, chat_id=job['chat'], **{field_name: ref}, **extra)
+                if isinstance(res, dict) and res.get('message_id'):
+                    sent_ids.append(res['message_id'])
         info = payload['info']
         for i, part in enumerate(payload['card']):
             await self.tg.call(
@@ -590,6 +812,7 @@ class App:
                 link_preview_options={'is_disabled': True},
                 **({'reply_markup': card_buttons(job, info)} if i == 0 else {}),
             )
+        return sent_ids
 
     async def heartbeat(self, job, phase):
         tick = 0
@@ -657,9 +880,11 @@ class App:
                 try:
                     phase[0] = 'upload'
                     await self.progress(job, 'Уже скачивал это. Отправляю сразу…', True)
-                    await self.replay(job, hit)
+                    sent_ids = await self.replay(job, hit)
                     await self.finish(job, None, 'done')
-                    log.info('Job %s cache replay done in %.2fs', jid, time.monotonic() - t_job)
+                    took = time.monotonic() - t_job
+                    self._record_done(job, sent_ids=sent_ids, took=took, cached=True, site=(hit.get('info') or {}).get('site'))
+                    log.info('Job %s cache replay done in %.2fs', jid, took)
                     return
                 except TelegramError as e:
                     if e.code != 400:
@@ -812,9 +1037,11 @@ class App:
                     self.store.remember(resolved_key, job['mode'], job['user'], private, payload)
 
             await self.finish(job, None, 'done')
+            took = time.monotonic() - t_job
+            self._record_done(job, sent_ids=ctx.sent_ids, took=took, cached=False, site=info.get('site'))
             log.info(
                 'Job %s done engine=%s files=%d extract=%.2fs dl=%.2fs prep=%.2fs upload=%.2fs total=%.2fs',
-                jid, res.engine, len(files), res.extract_s, res.download_s, prep_s, upload_s, time.monotonic() - t_job,
+                jid, res.engine, len(files), res.extract_s, res.download_s, prep_s, upload_s, took,
             )
             shutil.rmtree(folder, ignore_errors=True)
         except asyncio.CancelledError:
@@ -831,6 +1058,7 @@ class App:
             text = str(e) if not isinstance(e, asyncio.TimeoutError) else 'Загрузка заняла слишком много времени. Попробуйте ещё раз.'
             log.warning('Job %s failed (%s) in %.2fs: %s', jid, type(e).__name__, time.monotonic() - t_job, text)
             self.store.execute('UPDATE jobs SET error=? WHERE id=?', (text, jid))
+            self._record_fail(job, text)
             with contextlib.suppress(TelegramError):
                 await self.finish(job, html.escape(text), 'failed')
             self.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (jid,))
@@ -839,6 +1067,7 @@ class App:
             log.exception('Job %s unexpected failure: %s', jid, type(e).__name__)
             self.store.execute('UPDATE jobs SET error=? WHERE id=?', (type(e).__name__, jid))
             self.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (jid,))
+            self._record_fail(job, type(e).__name__)
             with contextlib.suppress(TelegramError):
                 await self.finish(job, 'Не удалось завершить загрузку. Попробуйте ещё раз.', 'failed')
             shutil.rmtree(folder, ignore_errors=True)
@@ -946,6 +1175,7 @@ class App:
         self.proxy_server, self.proxy = await start_proxy()
         self.pool = HttpPool(self.proxy)
         me = await self.tg.call('getMe')
+        self._bot_username = me.get('username', '')
         log.info('Started @%s (workers=%d)', me['username'], self.max_workers)
         await self.tg.call('deleteWebhook', drop_pending_updates=False)
         await self.tg.call('setMyCommands', commands=[{'command': c, 'description': d} for c, d in [
@@ -976,6 +1206,7 @@ class App:
             asyncio.create_task(self.dispatch()),
             asyncio.create_task(self.poll()),
             asyncio.create_task(self.janitor()),
+            asyncio.create_task(self.feed.run(self.stop)),
         ]
         stop_task = asyncio.create_task(self.stop.wait())
         done, _ = await asyncio.wait([*tasks, stop_task], return_when=asyncio.FIRST_COMPLETED)
