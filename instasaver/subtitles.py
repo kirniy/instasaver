@@ -583,7 +583,7 @@ def _parse_gemini_interaction(data: dict) -> tuple[list[WordTiming], str]:
 
 
 async def _stt_gemini_transcribe(audio_path: Path, api_key: str) -> tuple[list[WordTiming], str]:
-    """Primary word-level STT via Gemini Transcribe 1 Interactions API."""
+    """Primary word-level STT via Gemini Transcribe 1 Interactions API (with 503 retry)."""
     model = os.getenv("SUBS_GEMINI_STT_MODEL", "gemini-transcribe-1")
     url = "https://generativelanguage.googleapis.com/v1beta/interactions"
     audio_bytes = await asyncio.to_thread(audio_path.read_bytes)
@@ -603,15 +603,128 @@ async def _stt_gemini_transcribe(audio_path: Path, api_key: str) -> tuple[list[W
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     timeout = aiohttp.ClientTimeout(total=120, connect=15)
     async with aiohttp.ClientSession(timeout=timeout) as http:
-        async with http.post(url, headers=headers, json=payload) as resp:
-            if resp.status != 200:
-                body = (await resp.text())[:220]
-                raise RuntimeError(f"Gemini Transcribe HTTP {resp.status}: {body}")
-            data = await resp.json()
-    words, lang = _parse_gemini_interaction(data)
+        last_status = 0
+        for attempt in range(2):
+            async with http.post(url, headers=headers, json=payload) as resp:
+                last_status = resp.status
+                if resp.status == 200:
+                    data = await resp.json()
+                    words, lang = _parse_gemini_interaction(data)
+                    if not lang and _looks_russian(words):
+                        lang = "ru"
+                    return words, lang
+                if resp.status in (429, 500, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(1.5)
+                    continue
+                raise RuntimeError(f"Gemini Transcribe HTTP {resp.status}")
+        raise RuntimeError(f"Gemini Transcribe HTTP {last_status}")
+
+
+def _parse_sec(val) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) and f >= 0 else None
+    s = str(val).strip().rstrip("s")
+    if ":" in s:
+        parts = s.split(":")
+        try:
+            nums = [float(p) for p in parts]
+            if len(nums) == 2:
+                return nums[0] * 60.0 + nums[1]
+            if len(nums) == 3:
+                return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        except ValueError:
+            return None
+    try:
+        f = float(s)
+        return f if math.isfinite(f) and f >= 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_multimodal_stt_json(raw_text: str) -> tuple[list[WordTiming], str]:
+    txt = (raw_text or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.S).strip()
+    parsed = json.loads(txt)
+    lang = ""
+    items = []
+    if isinstance(parsed, dict):
+        lang = str(parsed.get("lang") or parsed.get("language") or "").lower().split("-")[0]
+        for k in ("segments", "words", "phrases", "items"):
+            if isinstance(parsed.get(k), list):
+                items = parsed[k]
+                break
+    elif isinstance(parsed, list):
+        items = parsed
+
+    words: list[WordTiming] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        seg_txt = str(it.get("text") or it.get("word") or "").strip()
+        if not seg_txt:
+            continue
+        st = _parse_sec(it.get("start"))
+        en = _parse_sec(it.get("end"))
+        if st is None:
+            st = words[-1].end if words else 0.0
+        if en is None or en <= st + 0.04:
+            en = st + max(0.25, len(seg_txt) * 0.06)
+        toks = [t for t in re.split(r"\s+", seg_txt) if t]
+        if len(toks) == 1:
+            words.append(WordTiming(toks[0], st, max(st + 0.04, en)))
+        else:
+            words.extend(distribute_word_timings(seg_txt, st, en))
     if not lang and _looks_russian(words):
         lang = "ru"
     return words, lang
+
+
+async def _stt_gemini_multimodal(audio_path: Path, api_key: str) -> tuple[list[WordTiming], str]:
+    """Resilient fallback STT using Gemini 3.5 Flash Lite / 3.8 Flash multimodal audio understanding."""
+    models = [
+        os.getenv("SUBS_GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
+        "gemini-3.8-flash",
+    ]
+    audio_bytes = await asyncio.to_thread(audio_path.read_bytes)
+    b64 = await asyncio.to_thread(lambda b: base64.b64encode(b).decode("ascii"), audio_bytes)
+    prompt = (
+        "Transcribe all spoken speech in this audio with accurate timestamps in seconds, "
+        "broken into short 2 to 5 word phrases. Detect the spoken language ISO code (e.g. 'ru', 'en', 'es'). "
+        "Return ONLY valid JSON: {\"lang\": \"en\", \"segments\": [{\"start\": 0.0, \"end\": 1.4, \"text\": \"...\"}]}. "
+        "If there is no speech at all, return {\"lang\": \"\", \"segments\": []}."
+    )
+    body = {
+        "contents": [{
+            "parts": [
+                {"inline_data": {"mime_type": "audio/ogg", "data": b64}},
+                {"text": prompt},
+            ]
+        }],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    timeout = aiohttp.ClientTimeout(total=120, connect=15)
+    last_status = 0
+    async with aiohttp.ClientSession(timeout=timeout) as http:
+        for model in dict.fromkeys(m for m in models if m):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            async with http.post(url, headers={"x-goog-api-key": api_key}, json=body) as resp:
+                last_status = resp.status
+                if resp.status != 200:
+                    continue
+                data = await resp.json()
+            parts = ((((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts")) or []
+            content = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+            try:
+                words, lang = _parse_multimodal_stt_json(content)
+                if words:
+                    return words, lang
+            except Exception:
+                continue
+    raise RuntimeError(f"Gemini multimodal STT failed (HTTP {last_status})")
 
 
 async def transcribe_words(audio_path: Path) -> tuple[list[WordTiming], str]:
@@ -629,7 +742,14 @@ async def transcribe_words(audio_path: Path) -> tuple[list[WordTiming], str]:
             if words:
                 return words, lang
         except Exception as exc:
-            log.warning("Gemini Transcribe STT failed (%s); trying fallback", type(exc).__name__)
+            log.warning("Gemini Transcribe STT failed (%s); trying multimodal fallback", exc)
+            last_err = exc
+        try:
+            words, lang = await _stt_gemini_multimodal(audio_path, gm_key)
+            if words:
+                return words, lang
+        except Exception as exc:
+            log.warning("Gemini multimodal STT failed (%s); trying fallback", exc)
             last_err = exc
     if dg_key:
         try:
