@@ -110,3 +110,7 @@ def test_default_welcome_video_path_exists():
     p = app._welcome_video_path()
     assert p.name == 'promo_instasaver_flagship_916.mp4'
     assert p.is_file()
+    # Telegram HTML parse_mode rejects unknown <tags> like <запрос>
+    import re
+    tags = re.findall(r'</?([a-zA-Zа-яА-ЯёЁ0-9_-]+)[^>]*>', WELCOME)
+    assert set(tags) <= {'b', 'i', 'u', 's', 'code', 'pre', 'a', 'tg-spoiler', 'blockquote'}
