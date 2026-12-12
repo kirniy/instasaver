@@ -668,7 +668,7 @@ class App:
             for chunk in iter(lambda: fh.read(1 << 20), b''):
                 h.update(chunk)
         digest = h.hexdigest()[:16]
-        res = (f'welcome_video_916_v2:{st.st_size}:{digest}', digest)
+        res = (f'welcome_video_916_v3:{st.st_size}:{digest}', digest)
         self._welcome_video_key_cache = (sig, res)
         return res
 
@@ -676,7 +676,7 @@ class App:
         """Stage welcome video inside DATA_DIR so Local Bot API container can read its file:// URI."""
         stage_dir = self.root.resolve() / 'welcome_video'
         stage_dir.mkdir(parents=True, exist_ok=True)
-        dst = stage_dir / f'instasaver_all_in_one_{digest}.mp4'
+        dst = stage_dir / f'instasaver_all_in_one_v3_{digest}.mp4'
         if dst.exists() and dst.stat().st_size == src.stat().st_size:
             return dst
         tmp = stage_dir / f'.tmp_{digest}_{os.getpid()}.mp4'
@@ -684,7 +684,7 @@ class App:
         os.replace(tmp, dst)
         for old in stage_dir.iterdir():
             if old != dst and (old.name.startswith('instasaver_all_in_one_') or old.name.startswith('.tmp_')):
-                if old.name == f'instasaver_all_in_one_{digest}_thumb.jpg':
+                if old.name == f'instasaver_all_in_one_v3_{digest}_thumb.jpg':
                     continue
                 with contextlib.suppress(OSError):
                     old.unlink()
@@ -696,7 +696,7 @@ class App:
             return None
         stage_dir = self.root.resolve() / 'welcome_video'
         stage_dir.mkdir(parents=True, exist_ok=True)
-        dst = stage_dir / f'instasaver_all_in_one_{digest}_thumb.jpg'
+        dst = stage_dir / f'instasaver_all_in_one_v3_{digest}_thumb.jpg'
         if dst.exists() and dst.stat().st_size == thumb_src.stat().st_size:
             return dst
         tmp = stage_dir / f'.tmp_thumb_{digest}_{os.getpid()}.jpg'
