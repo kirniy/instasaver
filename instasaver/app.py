@@ -668,7 +668,7 @@ class App:
             for chunk in iter(lambda: fh.read(1 << 20), b''):
                 h.update(chunk)
         digest = h.hexdigest()[:16]
-        res = (f'welcome_video_916:{st.st_size}:{digest}', digest)
+        res = (f'welcome_video_916_v2:{st.st_size}:{digest}', digest)
         self._welcome_video_key_cache = (sig, res)
         return res
 
@@ -684,8 +684,24 @@ class App:
         os.replace(tmp, dst)
         for old in stage_dir.iterdir():
             if old != dst and (old.name.startswith('instasaver_all_in_one_') or old.name.startswith('.tmp_')):
+                if old.name == f'instasaver_all_in_one_{digest}_thumb.jpg':
+                    continue
                 with contextlib.suppress(OSError):
                     old.unlink()
+        return dst
+
+    def _stage_welcome_thumb(self, src_video: Path, digest: str) -> Optional[Path]:
+        thumb_src = src_video.with_name(src_video.stem + '_thumb.jpg')
+        if not thumb_src.is_file():
+            return None
+        stage_dir = self.root.resolve() / 'welcome_video'
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        dst = stage_dir / f'instasaver_all_in_one_{digest}_thumb.jpg'
+        if dst.exists() and dst.stat().st_size == thumb_src.stat().st_size:
+            return dst
+        tmp = stage_dir / f'.tmp_thumb_{digest}_{os.getpid()}.jpg'
+        shutil.copyfile(thumb_src, tmp)
+        os.replace(tmp, dst)
         return dst
 
     @staticmethod
@@ -710,6 +726,7 @@ class App:
             parse_mode='HTML',
             width=1080,
             height=1920,
+            duration=26,
             supports_streaming=True,
         )
         try:
@@ -743,7 +760,11 @@ class App:
                         )
                     else:
                         staged = await asyncio.to_thread(self._stage_welcome_video, path, digest)
-                        result = await self.tg.call('sendVideo', chat_id=chat, video=staged.as_uri(), **common)
+                        staged_thumb = await asyncio.to_thread(self._stage_welcome_thumb, path, digest)
+                        upload_params = dict(common)
+                        if staged_thumb is not None:
+                            upload_params['thumbnail'] = staged_thumb.as_uri()
+                        result = await self.tg.call('sendVideo', chat_id=chat, video=staged.as_uri(), **upload_params)
                     vid_fid = ((result or {}).get('video') or {}).get('file_id')
                     if vid_fid:
                         try:
