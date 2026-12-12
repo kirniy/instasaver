@@ -23,7 +23,7 @@ def cleanup_jobs(store, root, active=(), now=None):
                 shutil.rmtree(folder)
                 removed+=1
     # Media references can remain in Telegram; local histories are short lived.
-    store.execute("DELETE FROM jobs WHERE state IN ('done','failed','cancelled') AND created<?",(now-86400,))
+    store.execute("DELETE FROM jobs WHERE state IN ('done','failed','cancelled','pending_subs') AND created<?",(now-86400,))
     store.execute('DELETE FROM sent WHERE job NOT IN (SELECT id FROM jobs)')
     store.execute('DELETE FROM inbox WHERE done=1 AND id<?',(store.offset()-1000,))
     store.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')

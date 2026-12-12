@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY,body TEXT NOT NULL,done INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,update_id INTEGER,chat INTEGER,user INTEGER,message INTEGER,url TEXT,mode TEXT,state TEXT DEFAULT 'queued',status_message INTEGER,created REAL,UNIQUE(update_id,url));
 CREATE TABLE IF NOT EXISTS settings(user INTEGER PRIMARY KEY,mode TEXT);
+CREATE TABLE IF NOT EXISTS user_subs(user INTEGER PRIMARY KEY,enabled INTEGER DEFAULT 0,style TEXT DEFAULT 'dynamic');
 CREATE TABLE IF NOT EXISTS sent(job INTEGER,item TEXT,kind TEXT,file_id TEXT,message INTEGER,PRIMARY KEY(job,item,kind));
 CREATE TABLE IF NOT EXISTS cache(key TEXT,mode TEXT,user INTEGER,private INTEGER,payload TEXT,created REAL,PRIMARY KEY(key,mode,user));
 CREATE TABLE IF NOT EXISTS tokens(token TEXT PRIMARY KEY,user INTEGER NOT NULL,chat INTEGER NOT NULL,created REAL NOT NULL);
@@ -43,6 +44,7 @@ CREATE INDEX IF NOT EXISTS idx_events_user_kind ON events(user,kind);
             self.db.execute('ALTER TABLE jobs ADD COLUMN error TEXT')
         # Completed sends are checkpointed individually, so resume only remaining work.
         self.db.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+        self.db.execute("UPDATE jobs SET state='pending_subs' WHERE state='starting'")
         self._backfill_users()
         self.db.commit()
 
@@ -83,6 +85,20 @@ CREATE INDEX IF NOT EXISTS idx_events_user_kind ON events(user,kind);
     def mode(self,user):
         r=self.db.execute('SELECT mode FROM settings WHERE user=?',(user,)).fetchone()
         return r[0] if r else 'video'
+
+    def subs_config(self,user):
+        r=self.db.execute('SELECT enabled,style FROM user_subs WHERE user=?',(user,)).fetchone()
+        if not r:
+            return False,'dynamic'
+        return bool(r[0]),(r[1] or 'dynamic')
+
+    def set_subs_enabled(self,user,enabled):
+        _,style=self.subs_config(user)
+        self.execute('INSERT OR REPLACE INTO user_subs(user,enabled,style) VALUES(?,?,?)',(user,int(bool(enabled)),style))
+
+    def set_subs_style(self,user,style):
+        enabled,_=self.subs_config(user)
+        self.execute('INSERT OR REPLACE INTO user_subs(user,enabled,style) VALUES(?,?,?)',(user,int(enabled),style))
 
     def add(self,u,m,url,mode=None):
         self.execute('INSERT OR IGNORE INTO jobs(update_id,chat,user,message,url,mode,created) VALUES(?,?,?,?,?,?,?)',

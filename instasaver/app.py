@@ -15,12 +15,13 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from . import botstat, growth_feed
+from . import botstat, growth_feed, subtitles
 from .cleanup import cleanup_jobs
 from .media import (
     MAX_BYTES,
     DownloadError,
     FetchResult,
+    _make_thumb,
     cookie_path,
     extract_audio,
     fetch_media_turbo,
@@ -50,7 +51,8 @@ WELCOME = (
     'Поиск по названию: /music <запрос>.\n\n'
     'Повторная ссылка приходит мгновенно.\n\n'
     '<b>Формат по умолчанию</b>: /settings\n'
-    '<b>Видео</b> смотреть в чате, <b>Оригинал</b> файлом, <b>ZIP</b> архивом, <b>Звук</b> mp3.\n\n'
+    '<b>Видео</b> смотреть в чате, <b>Оригинал</b> файлом, <b>ZIP</b> архивом, <b>Звук</b> mp3.\n'
+    '<b>Русские субтитры</b>: /subs (по умолчанию выкл, можно включить или просто прислать видео).\n\n'
     '<b>Кнопка «Поделиться» (iPhone / Mac / Android)</b>: /quick'
 )
 SEND = {
@@ -78,6 +80,8 @@ class _JobCtx:
 
 def url_key(url: str) -> str:
     """Stable canonical cache key: same post across different share/mirror links."""
+    if url.startswith('tgfile://'):
+        return url
     u = urlsplit(url)
     host = (u.hostname or '').lower().removeprefix('www.').removeprefix('m.').removeprefix('mobile.')
     host = {
@@ -205,7 +209,10 @@ def card_buttons(job, info, *, show_audio: bool = True):
     row = [{'text': 'Открыть пост', 'url': job['url']}]
     if show_audio and job['mode'] != 'audio':
         row.append({'text': 'Звук mp3', 'callback_data': f'audio:{job["id"]}', 'style': 'primary'})
-    return {'inline_keyboard': [row]}
+    rows = [row]
+    if show_audio and job['mode'] != 'audio' and not str(job['mode']).startswith('subs:'):
+        rows.append([{'text': '📝 Субтитры RU', 'callback_data': f'subs:{job["id"]}'}])
+    return {'inline_keyboard': rows}
 
 
 def caption_text(info, caption, url):
@@ -236,13 +243,51 @@ def _ym_track_title(t: dict) -> str:
     return str(t.get('title') or t.get('normalization') or 'Без названия')
 
 
-def buttons(job=None):
-    return {'inline_keyboard': [[{'text': 'Отменить', 'callback_data': f'cancel:{job}', 'style': 'danger'}]]} if job else {
+def buttons(job=None, *, subs_on: bool = False):
+    if job:
+        return {'inline_keyboard': [[{'text': 'Отменить', 'callback_data': f'cancel:{job}', 'style': 'danger'}]]}
+    subs_lbl = '📝 Субтитры RU: вкл' if subs_on else '📝 Субтитры RU: выкл'
+    return {
         'inline_keyboard': [
             [{'text': name, 'callback_data': 'mode:' + mode, 'style': 'primary'} for mode, name in MODES.items()],
+            [{'text': subs_lbl, 'callback_data': 'subs:menu'}],
             [{'text': '⚡ Кнопка «Поделиться» (iPhone / Android)', 'callback_data': 'quick:open'}],
         ]
     }
+
+
+def subs_menu_markup(enabled: bool, style: str) -> dict:
+    toggle = (
+        {'text': '⏹ Выключить авто-субтитры', 'callback_data': 'subs:toggle:0', 'style': 'danger'}
+        if enabled else
+        {'text': '✅ Включить авто-субтитры', 'callback_data': 'subs:toggle:1', 'style': 'primary'}
+    )
+    style_row = [
+        {
+            'text': (f'✓ {label}' if k == style else label),
+            'callback_data': f'subs:style:{k}',
+            **({'style': 'primary'} if k == style else {}),
+        }
+        for k, label in subtitles.SUB_STYLES.items()
+    ]
+    return {'inline_keyboard': [[toggle], style_row]}
+
+
+def _direct_video_info(m: dict) -> Optional[tuple[str, int, str, int]]:
+    """Extract (file_id, file_size, filename, duration_s) when a user sends a video directly to the bot."""
+    if isinstance(m.get('video'), dict) and m['video'].get('file_id'):
+        v = m['video']
+        return v['file_id'], int(v.get('file_size') or 0), v.get('file_name') or 'video.mp4', int(v.get('duration') or 0)
+    if isinstance(m.get('video_note'), dict) and m['video_note'].get('file_id'):
+        vn = m['video_note']
+        return vn['file_id'], int(vn.get('file_size') or 0), 'circle.mp4', int(vn.get('duration') or 0)
+    doc = m.get('document')
+    if isinstance(doc, dict) and doc.get('file_id'):
+        mime = (doc.get('mime_type') or '').lower()
+        name = (doc.get('file_name') or '').lower()
+        if mime.startswith('video/') or name.endswith(('.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi')):
+            return doc['file_id'], int(doc.get('file_size') or 0), doc.get('file_name') or 'video.mp4', 0
+    return None
 
 
 class App:
@@ -433,6 +478,22 @@ class App:
                 await self.cancel(int(data[7:]), user)
             elif data.startswith('audio:') and data[6:].isdigit():
                 await self.audio(int(data[6:]), user, u['update_id'])
+            elif data == 'subs:menu':
+                chat = (c.get('message') or {}).get('chat', {}).get('id', user)
+                await self.send_subs_menu(chat, user)
+            elif data in ('subs:toggle:0', 'subs:toggle:1'):
+                chat = (c.get('message') or {}).get('chat', {}).get('id', user)
+                self.store.set_subs_enabled(user, data.endswith('1'))
+                await self.send_subs_menu(chat, user, edit_message=(c.get('message') or {}).get('message_id'))
+            elif data.startswith('subs:style:') and data[11:] in subtitles.SUB_STYLES:
+                chat = (c.get('message') or {}).get('chat', {}).get('id', user)
+                self.store.set_subs_style(user, data[11:])
+                await self.send_subs_menu(chat, user, edit_message=(c.get('message') or {}).get('message_id'))
+            elif data.startswith('subs:') and data[5:].isdigit():
+                await self.subtitle_job(int(data[5:]), user, u['update_id'])
+            elif data.startswith('tgsubs:') and data[7:].isdigit():
+                chat = (c.get('message') or {}).get('chat', {}).get('id', user)
+                await self.start_direct_subs_job(int(data[7:]), user, chat)
             elif data.startswith('ym:') and len(data.split(':')) == 3 and all(x.isdigit() for x in data[3:].split(':')):
                 chat = (c.get('message') or {}).get('chat', {}).get('id', user)
                 await self.ymusic_pick(user, chat, data[3:], u['update_id'])
@@ -498,8 +559,23 @@ class App:
             arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ''
             await self.cmd_music(chat, user, arg)
             return
+        if command in ('/subs', '/субтитры', '/subtitles'):
+            arg = (text.split(None, 1)[1].strip().lower() if len(text.split(None, 1)) > 1 else '')
+            if arg in ('on', 'вкл', '1'):
+                self.store.set_subs_enabled(user, True)
+            elif arg in ('off', 'выкл', '0'):
+                self.store.set_subs_enabled(user, False)
+            elif arg in subtitles.SUB_STYLES:
+                self.store.set_subs_style(user, arg)
+            await self.send_subs_menu(chat, user)
+            return
         if command == '/settings':
-            await self.tg.message(chat, f'Формат по умолчанию: <b>{MODES[self.store.mode(user)]}</b>.', reply_markup=buttons())
+            subs_on, _ = self.store.subs_config(user)
+            await self.tg.message(
+                chat,
+                f'Формат по умолчанию: <b>{MODES[self.store.mode(user)]}</b>.',
+                reply_markup=buttons(subs_on=subs_on),
+            )
             return
         if command in ('/quick', '/shortcut'):
             await self.send_quick_menu(chat, user)
@@ -521,7 +597,11 @@ class App:
             return
         urls = links(m)
         if not urls:
-            await self.tg.message(chat, 'Пришлите <b>ссылку</b> на видео или публикацию. Можно просто переслать сообщение со ссылкой.')
+            dv = _direct_video_info(m)
+            if dv is not None:
+                await self._handle_direct_video(u['update_id'], m, user, chat, dv, uname, full_name)
+                return
+            await self.tg.message(chat, 'Пришлите <b>ссылку</b> на видео или публикацию, либо отправьте само <b>видео</b>, чтобы добавить русские субтитры.')
             return
         if len(urls) > 5:
             await self.tg.message(chat, 'Отправьте до пяти ссылок за раз.')
@@ -542,7 +622,18 @@ class App:
             except ValueError as e:
                 await self.tg.message(chat, html.escape(str(e)))
                 continue
-            job = self.store.add(u['update_id'], m, url, 'audio' if is_yamusic_url(url) else None)
+            subs_on, subs_style = self.store.subs_config(user)
+            if is_yamusic_url(url):
+                req_mode = 'audio'
+            elif subs_on and self.store.mode(user) == 'video':
+                if self._subs_quota_exceeded(user):
+                    await self.tg.message(chat, 'Дневной лимит авто-субтитров исчерпан, отправляю обычное видео.')
+                    req_mode = None
+                else:
+                    req_mode = f'subs:{subs_style}'
+            else:
+                req_mode = None
+            job = self.store.add(u['update_id'], m, url, req_mode)
             # Cache-hit fast-lane: replay instantly without waiting behind active downloads!
             # status_message=0 is NOT NULL (so restart recovery can claim it) yet falsy in Python.
             key = url_key(url)
@@ -752,6 +843,219 @@ class App:
             self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
         self._queue_event.set()
 
+    async def send_subs_menu(self, chat: int, user: int, *, edit_message: Optional[int] = None) -> None:
+        enabled, style = self.store.subs_config(user)
+        state_lbl = '<b>включены</b> (автоматически на новые видео)' if enabled else '<b>выключены</b> (по умолчанию)'
+        style_lbl = subtitles.SUB_STYLES.get(style, subtitles.SUB_STYLES['dynamic'])
+        text = (
+            '<b>📝 Динамические русские субтитры</b>\n\n'
+            f'Авто-режим: {state_lbl}\n'
+            f'Стиль: <b>{style_lbl}</b>\n\n'
+            'Если видео на английском или другом языке, бот сам переведёт речь на живой русский и синхронизирует подсветку по словам.\n\n'
+            'Можно оставить выключенным и добавлять субтитры кнопкой <b>«📝 Субтитры RU»</b> под любым скачанным видео, либо просто отправить видео-файл в чат.'
+        )
+        markup = subs_menu_markup(enabled, style)
+        if edit_message:
+            try:
+                await self.tg.call(
+                    'editMessageText', chat_id=chat, message_id=edit_message,
+                    text=text, parse_mode='HTML', reply_markup=markup,
+                )
+                return
+            except TelegramError:
+                pass
+        await self.tg.call('sendMessage', chat_id=chat, text=text, parse_mode='HTML', reply_markup=markup)
+
+    def _subs_quota_exceeded(self, user: int) -> bool:
+        if self._is_admin(user):
+            return False
+        limit = int(os.getenv('SUBS_DAILY_LIMIT', '20'))
+        if limit <= 0:
+            return False
+        used = self.store.db.execute(
+            "SELECT count(*) FROM jobs WHERE user=? AND mode LIKE 'subs:%' "
+            "AND state IN ('queued','running','done','starting') AND created>=?",
+            (user, time.time() - 86400),
+        ).fetchone()[0]
+        return used >= limit
+
+    async def subtitle_job(self, job_id: int, user: int, update_id: int) -> None:
+        source = self.store.db.execute('SELECT * FROM jobs WHERE id=? AND user=?', (job_id, user)).fetchone()
+        if not source:
+            return
+        if is_yamusic_url(source['url']):
+            await self.tg.message(source['chat'], 'В этом треке нет видео, субтитры можно добавить только к видео.')
+            return
+        if self._subs_quota_exceeded(user):
+            await self.tg.message(source['chat'], 'Достигнут дневной лимит субтитров (20 видео в сутки). Попробуйте завтра.')
+            return
+        busy = self.store.db.execute("SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchone()[0]
+        if busy >= 8:
+            await self.tg.message(source['chat'], 'Очередь заполнена. Дождитесь текущих загрузок.')
+            return
+        _, style = self.store.subs_config(user)
+        m = {'chat': {'id': source['chat']}, 'from': {'id': user}, 'message_id': source['message']}
+        job = self.store.add(update_id, m, source['url'], f'subs:{style}')
+        if not job['status_message']:
+            reply_kw = (
+                {'reply_parameters': {'message_id': source['message'], 'allow_sending_without_reply': True}}
+                if source['message'] else {}
+            )
+            status = await self.tg.message(
+                source['chat'], '<b>📝 Делаю русские субтитры</b>\nРаспознаю речь и оформляю видео.',
+                reply_markup=buttons(job['id']),
+                **reply_kw,
+            )
+            self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
+        self._queue_event.set()
+
+    async def _handle_direct_video(
+        self, update_id: int, m: dict, user: int, chat: int,
+        dv: tuple[str, int, str, int], uname: Optional[str], full_name: Optional[str],
+    ) -> None:
+        file_id, file_size, _, duration_s = dv
+        is_cloud_api = 'api.telegram.org' in self.tg.url
+        max_direct = 20 * 1024 * 1024 if is_cloud_api else MAX_BYTES
+        if file_size and file_size > max_direct:
+            lim_lbl = '20 МБ' if is_cloud_api else '1,95 ГБ'
+            await self.tg.message(chat, f'Видео слишком большое (максимум {lim_lbl}).')
+            return
+        if duration_s and duration_s > subtitles.MAX_SUB_DURATION_S:
+            await self.tg.message(
+                chat,
+                f'Для субтитров поддерживаются видео до {int(subtitles.MAX_SUB_DURATION_S // 60)} минут.',
+            )
+            return
+        busy = self.store.db.execute("SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchone()[0]
+        if busy >= 8:
+            await self.tg.message(chat, 'Очередь заполнена. Дождитесь текущих загрузок или нажмите /cancel.')
+            return
+        self.feed.mirror_in(chat_id=chat, message_id=m['message_id'], uid=user, username=uname, name=full_name)
+        enabled, style = self.store.subs_config(user)
+        tg_url = f'tgfile://{file_id}'
+        if enabled:
+            if self._subs_quota_exceeded(user):
+                await self.tg.message(chat, 'Достигнут дневной лимит субтитров (20 видео в сутки). Попробуйте завтра.')
+                return
+            job = self.store.add(update_id, m, tg_url, f'subs:{style}')
+            if not job['status_message']:
+                status = await self.tg.message(
+                    chat, '<b>📝 Видео принято</b>\nДобавляю динамические русские субтитры…',
+                    reply_parameters={'message_id': m['message_id'], 'allow_sending_without_reply': True},
+                    reply_markup=buttons(job['id']),
+                )
+                self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
+                self._spawn_bg(self.tg.reaction(chat, m['message_id'], '👀'))
+            self._queue_event.set()
+            return
+        job = self.store.add(update_id, m, tg_url, f'subs:{style}')
+        # Off by default: park the job until the user taps the 1-tap button
+        self.store.execute("UPDATE jobs SET state='pending_subs' WHERE id=?", (job['id'],))
+        style_lbl = subtitles.SUB_STYLES.get(style, subtitles.SUB_STYLES['dynamic'])
+        markup = {
+            'inline_keyboard': [
+                [{'text': f'📝 Добавить русские субтитры ({style_lbl})', 'callback_data': f'tgsubs:{job["id"]}', 'style': 'primary'}],
+                [{'text': '🎨 Выбрать стиль субтитров', 'callback_data': 'subs:menu'}],
+            ]
+        }
+        await self.tg.call(
+            'sendMessage', chat_id=chat,
+            text='🎬 <b>Видео получено.</b>\nДобавить красивые динамические русские субтитры?',
+            parse_mode='HTML',
+            reply_parameters={'message_id': m['message_id'], 'allow_sending_without_reply': True},
+            reply_markup=markup,
+        )
+
+    async def start_direct_subs_job(self, job_id: int, user: int, chat: Optional[int] = None) -> None:
+        job = self.store.db.execute('SELECT * FROM jobs WHERE id=? AND user=?', (job_id, user)).fetchone()
+        if not job or job['state'] != 'pending_subs':
+            if chat and (not job or job['state'] not in ('queued', 'running', 'starting')):
+                await self.tg.message(chat, 'Это видео устарело или уже обработано. Пришлите видео заново.')
+            return
+        if self._subs_quota_exceeded(user):
+            await self.tg.message(job['chat'], 'Достигнут дневной лимит субтитров (20 видео в сутки). Попробуйте завтра.')
+            return
+        busy = self.store.db.execute("SELECT count(*) FROM jobs WHERE user=? AND state IN ('queued','running')", (user,)).fetchone()[0]
+        if busy >= 8:
+            await self.tg.message(job['chat'], 'Очередь заполнена. Дождитесь текущих загрузок.')
+            return
+        _, style = self.store.subs_config(user)
+        # Claim atomically as 'starting' so neither double-taps nor workers can touch it until status_message is saved
+        cur = self.store.execute(
+            "UPDATE jobs SET state='starting', mode=? WHERE id=? AND user=? AND state='pending_subs'",
+            (f'subs:{style}', job['id'], user),
+        )
+        if cur.rowcount != 1:
+            return
+        reply_kw = (
+            {'reply_parameters': {'message_id': job['message'], 'allow_sending_without_reply': True}}
+            if job['message'] else {}
+        )
+        try:
+            status = await self.tg.message(
+                job['chat'], '<b>📝 Делаю русские субтитры</b>\nРаспознаю речь и оформляю видео.',
+                reply_markup=buttons(job['id']),
+                **reply_kw,
+            )
+        except Exception:
+            self.store.execute(
+                "UPDATE jobs SET state='pending_subs' WHERE id=? AND state='starting'",
+                (job['id'],),
+            )
+            raise
+        self.store.execute(
+            "UPDATE jobs SET state='queued', status_message=? WHERE id=? AND state='starting'",
+            (status['message_id'], job['id']),
+        )
+        self._queue_event.set()
+
+    async def _download_tg_file(self, file_id: str, folder: Path) -> Path:
+        finfo = await self.tg.call('getFile', file_id=file_id)
+        fp = str(finfo.get('file_path') or '')
+        if not fp:
+            raise DownloadError('Не удалось получить видео из Telegram.')
+        dest = folder / 'source.mp4'
+        # Local Bot API (--local) returns an absolute path inside the container (e.g. /api/<token>/videos/...)
+        candidates: list[Path] = []
+        raw_p = Path(fp)
+        if raw_p.is_absolute():
+            candidates.append(raw_p)
+            api_dir = Path(os.getenv('BOT_API_DATA_DIR', str(self.root.parent / 'api')))
+            if fp.startswith('/api/'):
+                candidates.append(api_dir / fp[len('/api/'):])
+            elif fp.startswith('/var/lib/telegram-bot-api/'):
+                candidates.append(api_dir / fp[len('/var/lib/telegram-bot-api/'):])
+        for cand in candidates:
+            if cand.is_file() and os.access(cand, os.R_OK):
+                try:
+                    await asyncio.to_thread(shutil.copy2, cand, dest)
+                    return dest
+                except OSError:
+                    pass
+        if raw_p.is_absolute():
+            # Local Bot API --local mode does not serve absolute paths over HTTP
+            log.warning('Local Bot API file not accessible on host (candidates=%d)', len(candidates))
+            raise DownloadError('Не удалось прочитать видео с сервера Telegram.')
+        file_base = self.tg.url.replace('/bot', '/file/bot', 1)
+        dl_url = file_base + fp.lstrip('/')
+        written = 0
+        try:
+            async with self.tg.session.get(dl_url) as resp:
+                if resp.status != 200:
+                    raise DownloadError(f'Не удалось скачать видео из Telegram (HTTP {resp.status}).')
+                with dest.open('wb') as fh:
+                    async for chunk in resp.content.iter_chunked(256 * 1024):
+                        written += len(chunk)
+                        if written > MAX_BYTES:
+                            raise DownloadError('Видео слишком большое (максимум 1,95 ГБ).')
+                        fh.write(chunk)
+        except DownloadError:
+            raise
+        except Exception as exc:
+            log.warning('Telegram file HTTP download failed: %s', type(exc).__name__)
+            raise DownloadError('Не удалось скачать видео из Telegram.') from None
+        return dest
+
     async def cmd_music(self, chat, user, query: str) -> None:
         """`/music <запрос>`: search Yandex Music and offer tracks as buttons."""
         text = (query or '').strip()
@@ -956,11 +1260,12 @@ class App:
                 if isinstance(res, dict) and res.get('message_id'):
                     sent_ids.append(res['message_id'])
         info = payload['info']
+        show_audio = not all(k == 'text' for k, _, _ in payload['items'])
         for i, part in enumerate(payload['card']):
             await self.tg.call(
                 'sendMessage', chat_id=job['chat'], text=part, parse_mode='HTML',
                 link_preview_options={'is_disabled': True},
-                **({'reply_markup': card_buttons(job, info)} if i == 0 else {}),
+                **({'reply_markup': card_buttons(job, info, show_audio=show_audio)} if i == 0 else {}),
             )
         return sent_ids
 
@@ -1025,7 +1330,12 @@ class App:
             while (existing := self._inflight.get(dedup_key)) is not None:
                 await existing.wait()
 
-            hit = None if self.store.db.execute('SELECT 1 FROM sent WHERE job=?', (jid,)).fetchone() else self.store.cached(key, job['mode'], job['user'])
+            is_tgfile = str(job['url']).startswith('tgfile://')
+            hit = (
+                None
+                if (is_tgfile or self.store.db.execute('SELECT 1 FROM sent WHERE job=?', (jid,)).fetchone())
+                else self.store.cached(key, job['mode'], job['user'])
+            )
             if hit:
                 try:
                     phase[0] = 'upload'
@@ -1048,6 +1358,31 @@ class App:
 
             if shutil.disk_usage(self.root).free < 6_000_000_000:
                 raise DownloadError('На сервере временно недостаточно места. Попробуйте позже.')
+
+            # Direct Telegram video -> dynamic Russian subtitles
+            if str(job['url']).startswith('tgfile://'):
+                style = str(job['mode']).split(':', 1)[1] if ':' in str(job['mode']) else 'dynamic'
+                await self.progress(job, 'Загружаю видео…', True)
+                src_video = await self._download_tg_file(str(job['url'])[len('tgfile://'):], folder)
+                out_mp4, s_meta = await subtitles.add_russian_subtitles(
+                    src_video, folder, style=style,
+                    progress_cb=lambda msg: self.progress(job, msg, True),
+                    cancel_event=cancel_ev,
+                )
+                thumb = await _make_thumb(out_mp4, folder / 'thumb.jpg')
+                phase[0] = 'upload'
+                await self.progress(job, 'Отправляю видео с субтитрами…', True)
+                await self.send_once(
+                    job, out_mp4.name, 'video', out_mp4, ctx=ctx, supports_streaming=True,
+                    width=s_meta['width'], height=s_meta['height'], duration=s_meta['duration'],
+                    **({'thumbnail': thumb.as_uri()} if thumb else {}),
+                )
+                await self.finish(job, None, 'done')
+                took = time.monotonic() - t_job
+                self._record_done(job, sent_ids=ctx.sent_ids, took=took, cached=False, site='tg_video')
+                log.info('Job %s direct subs(%s) done phrases=%d total=%.2fs', jid, style, s_meta['phrases'], took)
+                shutil.rmtree(folder, ignore_errors=True)
+                return
 
             await self.progress(job, 'Открываю ссылку…', True)
             res = await self.download(job, folder, cancel_ev)
@@ -1114,6 +1449,25 @@ class App:
                             title=(t_name or stem)[:64],
                             performer=(t_artist or info['artist'] or info['creator'] or '')[:64],
                         )
+            elif str(job['mode']).startswith('subs:'):
+                style = str(job['mode']).split(':', 1)[1] or 'dynamic'
+                video_src = next((f for f in files if f.suffix.lower() not in IMAGES), None)
+                if not video_src:
+                    raise DownloadError('В этой публикации только фото: субтитры можно добавить только к видео.')
+                out_mp4, s_meta = await subtitles.add_russian_subtitles(
+                    video_src, folder, style=style,
+                    progress_cb=lambda msg: self.progress(job, msg, True),
+                    cancel_event=cancel_ev,
+                )
+                thumb = await _make_thumb(out_mp4, folder / 'thumb.jpg')
+                prep_s = time.monotonic() - t_prep
+                t_upload = time.monotonic()
+                await self.progress(job, 'Отправляю видео с субтитрами…', True)
+                await self.send_once(
+                    job, out_mp4.name, 'video', out_mp4, ctx=ctx, supports_streaming=True,
+                    width=s_meta['width'], height=s_meta['height'], duration=s_meta['duration'],
+                    **({'thumbnail': thumb.as_uri()} if thumb else {}),
+                )
             elif job['mode'] == 'zip' or (job['mode'] == 'document' and len(files) > 1):
                 await self.progress(job, 'Собираю ZIP…', True)
                 archive = folder / (stem + '.zip')
@@ -1365,6 +1719,7 @@ class App:
         await self.tg.call('deleteWebhook', drop_pending_updates=False)
         await self.tg.call('setMyCommands', commands=[{'command': c, 'description': d} for c, d in [
             ('start', 'Скачать по ссылке'),
+            ('subs', 'Русские субтитры к видео'),
             ('quick', 'Кнопка «Поделиться» (iPhone / Android)'),
             ('music', 'Найти трек в Яндекс Музыке'),
             ('settings', 'Видео, оригинал, ZIP или звук'),
