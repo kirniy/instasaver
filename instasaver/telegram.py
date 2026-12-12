@@ -86,3 +86,28 @@ class Telegram:
         except TelegramError as e:
             if e.code in (400, 404):
                 self.drafts = False
+
+    async def send_video_multipart(self, chat, path, filename='video.mp4', **params):
+        """Upload a local video via multipart/form-data (for standard Cloud Bot API)."""
+        form = aiohttp.FormData()
+        form.add_field('chat_id', str(chat))
+        for k, v in params.items():
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                form.add_field(k, 'true' if v else 'false')
+            else:
+                form.add_field(k, str(v))
+        with open(path, 'rb') as fh:
+            form.add_field('video', fh, filename=filename, content_type='video/mp4')
+            timeout = aiohttp.ClientTimeout(total=1800, connect=20)
+            async with self.session.post(self.url + 'sendVideo', data=form, timeout=timeout) as r:
+                try:
+                    data = await r.json(content_type=None)
+                except (aiohttp.ContentTypeError, ValueError):
+                    raise TelegramError(r.status, f'Non-JSON Telegram response (HTTP {r.status})') from None
+        if isinstance(data, dict) and data.get('ok'):
+            return data['result']
+        code = data.get('error_code', r.status) if isinstance(data, dict) else r.status
+        desc = data.get('description', 'Telegram error') if isinstance(data, dict) else 'Telegram error'
+        raise TelegramError(code, desc)

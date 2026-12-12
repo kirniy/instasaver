@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import hashlib
 import html
 import json
 import logging
@@ -535,14 +536,14 @@ class App:
             elif source:
                 self.store.record_event(user, 'entry', source=source)
                 self.feed.returned(user, username=uname, name=full_name, source=source)
-            await self.tg.message(chat, WELCOME)
+            await self._send_welcome(chat)
             return
         _, created = self.store.ensure_user(user, username=uname, name=full_name, lang=lang)
         if created:
             self.store.record_event(user, 'start', source='organic')
             self.feed.new_user(user, username=uname, name=full_name, lang=lang, source='organic')
         if command == '/help':
-            await self.tg.message(chat, WELCOME)
+            await self._send_welcome(chat)
             return
         if command == '/stats':
             await self.cmd_stats(chat, user)
@@ -652,6 +653,115 @@ class App:
                 self.store.execute('UPDATE jobs SET status_message=? WHERE id=?', (status['message_id'], job['id']))
                 self._spawn_bg(self.tg.reaction(chat, m['message_id'], '👀'))
             self._queue_event.set()
+
+    def _welcome_video_path(self) -> Path:
+        return Path(__file__).resolve().parent.parent / 'assets' / 'promo_instasaver_flagship_916.mp4'
+
+    def _welcome_video_cache_key(self, path: Path) -> tuple[str, str]:
+        st = path.stat()
+        sig = (str(path), st.st_size, st.st_mtime_ns)
+        cached = getattr(self, '_welcome_video_key_cache', None)
+        if cached and cached[0] == sig:
+            return cached[1]
+        h = hashlib.sha256()
+        with path.open('rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                h.update(chunk)
+        digest = h.hexdigest()[:16]
+        res = (f'welcome_video_916:{st.st_size}:{digest}', digest)
+        self._welcome_video_key_cache = (sig, res)
+        return res
+
+    def _stage_welcome_video(self, src: Path, digest: str) -> Path:
+        """Stage welcome video inside DATA_DIR so Local Bot API container can read its file:// URI."""
+        stage_dir = self.root.resolve() / 'welcome_video'
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        dst = stage_dir / f'instasaver_all_in_one_{digest}.mp4'
+        if dst.exists() and dst.stat().st_size == src.stat().st_size:
+            return dst
+        tmp = stage_dir / f'.tmp_{digest}_{os.getpid()}.mp4'
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+        for old in stage_dir.iterdir():
+            if old != dst and (old.name.startswith('instasaver_all_in_one_') or old.name.startswith('.tmp_')):
+                with contextlib.suppress(OSError):
+                    old.unlink()
+        return dst
+
+    @staticmethod
+    def _is_stale_file_id_error(exc: TelegramError) -> bool:
+        if exc.code != 400:
+            return False
+        msg = str(exc).lower()
+        return any(tok in msg for tok in (
+            'wrong file identifier',
+            'wrong remote file identifier',
+            'file reference',
+            'invalid file',
+            'file_id',
+        ))
+
+    async def _send_welcome_video(self, chat: int) -> bool:
+        path = self._welcome_video_path()
+        if not path.is_file():
+            return False
+        common = dict(
+            caption=WELCOME,
+            parse_mode='HTML',
+            width=1080,
+            height=1920,
+            supports_streaming=True,
+        )
+        try:
+            key, digest = await asyncio.to_thread(self._welcome_video_cache_key, path)
+            failed_fid = None
+            fid = self.store.kv_get(key)
+            if fid:
+                try:
+                    await self.tg.call('sendVideo', chat_id=chat, video=fid, **common)
+                    return True
+                except TelegramError as exc:
+                    if not self._is_stale_file_id_error(exc):
+                        log.info('welcome video cached send failed (code=%s): %s', exc.code, exc)
+                        return False
+                    failed_fid = fid
+                    log.info('welcome video cached file_id stale (%s), re-uploading: %s', key, exc)
+            lock = getattr(self, '_welcome_video_lock', None)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._welcome_video_lock = lock
+            fresh_fid = None
+            async with lock:
+                fid = self.store.kv_get(key)
+                if fid and fid != failed_fid:
+                    fresh_fid = fid
+                else:
+                    is_cloud = 'api.telegram.org' in (getattr(self.tg, 'url', '') or '').lower()
+                    if is_cloud:
+                        result = await self.tg.send_video_multipart(
+                            chat, path, filename='instasaver_all_in_one.mp4', **common,
+                        )
+                    else:
+                        staged = await asyncio.to_thread(self._stage_welcome_video, path, digest)
+                        result = await self.tg.call('sendVideo', chat_id=chat, video=staged.as_uri(), **common)
+                    vid_fid = ((result or {}).get('video') or {}).get('file_id')
+                    if vid_fid:
+                        try:
+                            self.store.kv_set(key, vid_fid)
+                        except Exception as exc:
+                            log.warning('welcome video kv_set failed: %s', exc)
+                    return True
+            if fresh_fid:
+                await self.tg.call('sendVideo', chat_id=chat, video=fresh_fid, **common)
+                return True
+        except Exception as exc:
+            log.warning('welcome video not sent, falling back to text: %s', exc)
+            return False
+
+    async def _send_welcome(self, chat: int) -> None:
+        if await self._send_welcome_video(chat):
+            return
+        await self.tg.message(chat, WELCOME)
 
     async def send_quick_menu(self, chat, user, *, reset=False):
         tok = self.store.reset_token(user, chat) if reset else self.store.get_or_create_token(user, chat)
