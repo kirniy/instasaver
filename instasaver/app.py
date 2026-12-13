@@ -1426,11 +1426,21 @@ class App:
                 )
             manifest.unlink()
 
-        # Personal cookies are never used on requests from other users.
-        resolver = (lambda u: cookie_path(u, self.secrets)) if job['user'] == self.owner else None
+        # Owner gets full cookie access (including private/protected posts).
+        # Other users get public-only cookie fallback strictly limited to guarded sites
+        # (currently X/Twitter 18+ age-gated posts where `protected is False` is enforced fail-closed).
+        is_owner = job['user'] == self.owner
+        if is_owner:
+            resolver = lambda u: cookie_path(u, self.secrets)
+        else:
+            raw_pub = os.getenv('PUBLIC_COOKIE_SITES', 'twitter').strip()
+            safe_public_sites = frozenset({'twitter'})
+            pub_sites = frozenset(s.strip().lower() for s in raw_pub.split(',') if s.strip()) & safe_public_sites
+            resolver = (lambda u: cookie_path(u, self.secrets, allowed_sites=pub_sites)) if pub_sites else None
         res = await fetch_media_turbo(
             job['url'], folder, self.proxy, lambda s: self.progress(job, s),
             pool=self.pool, cookie_resolver=resolver, cancel_event=cancel_event,
+            allow_protected=is_owner,
         )
         res.files = rename_files(res.files, nice_name(post_info(folder, res.resolved_url or job['url'])))
         manifest.write_text(json.dumps({

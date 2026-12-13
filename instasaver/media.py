@@ -23,10 +23,12 @@ from .extractors import (
     COOKIE_HEALTH,
     ExtractedPost,
     MediaItem,
+    TwitterAccessError,
     extract_instagram,
     extract_threads,
     extract_tiktok_tikwm,
     extract_twitter,
+    extract_twitter_graphql,
     is_short_or_share_url,
     normalize_social_url,
     parse_instagram_shortcode,
@@ -210,6 +212,10 @@ def friendly_error(raw: str) -> str:
     s = (raw or '').lower()
     if 'this post may not be comfortable for some audiences' in s:
         return 'TikTok ограничил доступ к этой публикации по возрасту. Владельцу бота нужно обновить cookies авторизованного аккаунта TikTok.'
+    if 'suspended' in s:
+        return 'Аккаунт автора заблокирован, публикация недоступна.'
+    if 'bouncedeleted' in s:
+        return 'Публикация удалена автором или площадкой.'
     if any(x in s for x in ('sign in', 'login', 'cookies', 'authentication', 'confirm you’re not', "confirm you're not")):
         return 'Площадка запросила вход или проверку аккаунта. Попробуйте позже или пришлите другую публичную ссылку.'
     if any(x in s for x in ('private', 'not available', 'unavailable', 'removed', '404')):
@@ -223,12 +229,19 @@ def friendly_error(raw: str) -> str:
     return 'Не получилось скачать материал с этой площадки. Проверьте ссылку и попробуйте ещё раз.'
 
 
-def _is_auth_failure(raw: str) -> bool:
+def _is_auth_failure(raw: str, *, is_twitter: bool = False) -> bool:
     s = (raw or '').lower()
+    if is_twitter and ('not authorized' in s or 'protected' in s):
+        return False
     return any(k in s for k in _AUTH_ERROR_MARKERS)
 
 
-def cookie_path(url: str, secrets: str | Path) -> Optional[Path]:
+def cookie_path(
+    url: str,
+    secrets: str | Path,
+    *,
+    allowed_sites: Optional[set[str] | frozenset[str] | tuple[str, ...]] = None,
+) -> Optional[Path]:
     host = (urlsplit(url).hostname or '').lower()
     for site, domains in {
         'youtube': ('youtube.com', 'youtu.be'),
@@ -237,6 +250,8 @@ def cookie_path(url: str, secrets: str | Path) -> Optional[Path]:
         'twitter': ('x.com', 'twitter.com'),
         'yandex': ('yandex.ru', 'yandex.com', 'yandex.by', 'yandex.net'),
     }.items():
+        if allowed_sites is not None and site not in allowed_sites:
+            continue
         if any(host == d or host.endswith('.' + d) for d in domains):
             p = Path(secrets) / (site + '.txt')
             if p.is_file():
@@ -417,6 +432,7 @@ async def _ytdlp_inproc(
     validate_url(url)
     host = (urlsplit(url).hostname or '').lower().removeprefix('www.').removeprefix('m.')
     is_yt = host in ('youtube.com', 'youtu.be') or host.endswith('.youtube.com')
+    is_tw = host in ('x.com', 'twitter.com')
     loop = asyncio.get_running_loop()
 
     jar: Optional[Path] = None
@@ -507,7 +523,7 @@ async def _ytdlp_inproc(
         raise asyncio.CancelledError() from None
     except Exception as exc:
         raw = str(exc)
-        if cookies and _is_auth_failure(raw):
+        if cookies and _is_auth_failure(raw, is_twitter=is_tw):
             COOKIE_HEALTH.mark_bad(cookies)
         raise DownloadError(friendly_error(raw)) from None
     extract_s = time.monotonic() - t_ext
@@ -916,7 +932,8 @@ async def gallery(url, folder, proxy, progress, cookies=None):
         if p.is_file() and p.suffix.lower() in ('.mp4', '.jpg', '.jpeg', '.png', '.webp', '.gif', '.mov', '.webm')
     )
     if code or not files:
-        if cookies and _is_auth_failure(raw):
+        gal_host = (urlsplit(url).hostname or '').lower().removeprefix('www.').removeprefix('m.').removeprefix('mobile.')
+        if cookies and _is_auth_failure(raw, is_twitter=gal_host in ('x.com', 'twitter.com')):
             COOKIE_HEALTH.mark_bad(cookies)
         raise DownloadError(friendly_error(raw))
     if cookies:
@@ -961,6 +978,7 @@ async def fetch_media_turbo(
     cookies: Optional[Path] = None,
     cookie_resolver: Optional[Callable[[str], Optional[Path]]] = None,
     cancel_event: Optional[asyncio.Event] = None,
+    allow_protected: bool = False,
 ) -> FetchResult:
     """Multi-engine racing/cascading downloader across Instagram, TikTok, X, YouTube,
     Threads, Pinterest, Reddit, VK, and 1800+ sites."""
@@ -1045,8 +1063,38 @@ async def fetch_media_turbo(
                     raise
                 log.info('Native engine %s download failed (%s); cascading to yt-dlp', native_post.engine, exc)
 
-        # 3. Warm in-process yt-dlp 2026.12.6 (smart cookie strategy + Circuit Breaker)
+        # 2.5 Authenticated X/Twitter GraphQL fast-path for age-restricted 18+ posts
+        # (runs only after anonymous fxtwitter/vxtwitter failed; rejects protected accounts for non-owners)
         healthy_cookies = cookies if COOKIE_HEALTH.is_healthy(cookies) else None
+        tw_cookie_allowed = allow_protected
+        if is_tw and healthy_cookies is not None:
+            t_tw_auth = time.monotonic()
+            try:
+                tw_post, tw_protected, tw_verified_public = await extract_twitter_graphql(
+                    work_url, healthy_cookies, proxy=proxy, allow_protected=allow_protected,
+                )
+            except TwitterAccessError as exc:
+                raise DownloadError(str(exc)) from None
+            tw_cookie_allowed = allow_protected or tw_verified_public
+            if tw_post is not None:
+                t_dl_tw = time.monotonic()
+                try:
+                    files, thumb = await _materialize_post(tw_post, folder, active_pool, progress)
+                    return FetchResult(
+                        files=files, engine=tw_post.engine, private=bool(tw_protected), resolved_url=work_url,
+                        extract_s=time.monotonic() - t_tw_auth, download_s=time.monotonic() - t_dl_tw,
+                        thumb_path=thumb,
+                    )
+                except DownloadError as exc:
+                    if 'больше 20' in str(exc) or 'большой' in str(exc):
+                        raise
+                    log.info('Authenticated X GraphQL download failed (%s); cascading to yt-dlp', exc)
+            # Re-evaluate cookie health in case GraphQL detected an expired session
+            healthy_cookies = cookies if COOKIE_HEALTH.is_healthy(cookies) else None
+
+        # 3. Warm in-process yt-dlp 2026.12.6 (smart cookie strategy + Circuit Breaker)
+        if is_tw and not tw_cookie_allowed:
+            healthy_cookies = None
         # YouTube on datacenter IP: try anonymous web_embedded first (bypasses datacenter bot-check
         # and delivers up to 1080p avc1 HLS), cascading to healthy cookies / android_vr if embedding
         # is disabled or age-gated. All other sites try anonymous first, then cookies.
@@ -1090,8 +1138,8 @@ async def fetch_media_turbo(
                     work_url, folder, proxy, active_pool, progress, jar, cancel_event=cancel_event,
                 )
                 return FetchResult(
-                    files=files, engine='ytdlp_inproc', private=bool(jar), resolved_url=work_url,
-                    extract_s=ext_s, download_s=dl_s, thumb_path=thumb,
+                    files=files, engine='ytdlp_inproc', private=bool(jar and (not is_tw or allow_protected)),
+                    resolved_url=work_url, extract_s=ext_s, download_s=dl_s, thumb_path=thumb,
                 )
             except DownloadError as exc:
                 last_err = exc
@@ -1131,15 +1179,15 @@ async def fetch_media_turbo(
 
         # 5. Universal gallery-dl fallback (image posts, Pinterest pins, Reddit galleries, IG/X fallback)
         if is_gallery_host or (last_err and ('не поддерживается' in str(last_err).lower() or 'не получилось' in str(last_err).lower())):
-            gal_cookies = cookies if COOKIE_HEALTH.is_healthy(cookies) else None
+            gal_cookies = cookies if (COOKIE_HEALTH.is_healthy(cookies) and (not is_tw or tw_cookie_allowed)) else None
             gal_plan = [None, gal_cookies] if gal_cookies is not None else [None]
             for jar in gal_plan:
                 t_g = time.monotonic()
                 try:
                     files = await gallery(work_url, folder, proxy, progress, jar)
                     return FetchResult(
-                        files=files, engine='gallery_dl', private=bool(jar), resolved_url=work_url,
-                        download_s=time.monotonic() - t_g,
+                        files=files, engine='gallery_dl', private=bool(jar and (not is_tw or allow_protected)),
+                        resolved_url=work_url, download_s=time.monotonic() - t_g,
                     )
                 except DownloadError as g_err:
                     last_err = g_err

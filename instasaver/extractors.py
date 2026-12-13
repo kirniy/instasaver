@@ -28,6 +28,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -75,6 +77,10 @@ class ExtractedPost:
     metadata: dict
     thumbnail_url: str = ''
     headers: dict[str, str] = field(default_factory=dict)
+
+
+class TwitterAccessError(Exception):
+    """Definitive per-tweet X/Twitter access error (protected, suspended, deleted)."""
 
 
 class CookieHealth:
@@ -758,6 +764,349 @@ async def extract_twitter(url: str, pool: HttpPool) -> Optional[ExtractedPost]:
         'thumbnail': thumb_url,
     }
     return ExtractedPost(engine='vxtwitter', site='twitter', items=items, metadata=meta, thumbnail_url=thumb_url)
+
+
+def _unwrap_tweet_result(node: object) -> dict:
+    if not isinstance(node, dict):
+        return {}
+    if node.get('__typename') == 'TweetWithVisibilityResults' and isinstance(node.get('tweet'), dict):
+        return node['tweet']
+    return node
+
+
+def _tweet_user_info(tweet: dict) -> tuple[str, str, Optional[bool]]:
+    """Return `(screen_name, display_name, is_protected)` from a GraphQL Tweet node.
+
+    Fails closed: returns `is_protected=None` when X omits explicit boolean `protected`
+    fields so non-owner requests never treat an unknown schema as public.
+    """
+    user_res = ((tweet.get('core') or {}).get('user_results') or {}).get('result') or {}
+    if not isinstance(user_res, dict) or not user_res:
+        return '', '', None
+    legacy = user_res.get('legacy') or {}
+    core = user_res.get('core') or {}
+    privacy = user_res.get('privacy') or {}
+    handle = str(legacy.get('screen_name') or core.get('screen_name') or '').strip()
+    name = str(legacy.get('name') or core.get('name') or handle).strip()
+    prot_vals = [
+        v for v in (legacy.get('protected'), privacy.get('protected'))
+        if isinstance(v, bool)
+    ]
+    if not prot_vals:
+        return handle, name, None
+    return handle, name, any(prot_vals)
+
+
+def _parse_graphql_media(tweet: dict) -> tuple[list[MediaItem], str, Optional[int]]:
+    legacy = tweet.get('legacy') or {}
+    media_list = (
+        (legacy.get('extended_entities') or {}).get('media')
+        or (legacy.get('entities') or {}).get('media')
+        or []
+    )
+    items: list[MediaItem] = []
+    thumb_url = ''
+    duration: Optional[int] = None
+
+    for m_item in media_list[:20]:
+        if not isinstance(m_item, dict):
+            continue
+        mtype = str(m_item.get('type') or '').lower()
+        orig_info = m_item.get('original_info') or {}
+        w = int(orig_info.get('width') or 0)
+        h = int(orig_info.get('height') or 0)
+        if mtype in ('video', 'animated_gif'):
+            vinfo = m_item.get('video_info') or {}
+            best_url = ''
+            best_br = -1
+            for var in (vinfo.get('variants') or []):
+                if not isinstance(var, dict):
+                    continue
+                if (var.get('content_type') or '') == 'video/mp4' and var.get('url'):
+                    br = int(var.get('bitrate') or 0)
+                    if br >= best_br:
+                        best_br = br
+                        best_url = str(var['url'])
+            if best_url:
+                items.append(MediaItem(url=best_url, kind='video', ext='.mp4', width=w, height=h))
+                if not thumb_url and m_item.get('media_url_https'):
+                    thumb_url = str(m_item['media_url_https'])
+                if duration is None and vinfo.get('duration_millis'):
+                    try:
+                        duration = max(1, int(round(float(vinfo['duration_millis']) / 1000.0)))
+                    except (TypeError, ValueError):
+                        pass
+        elif mtype == 'photo' and m_item.get('media_url_https'):
+            purl = str(m_item['media_url_https'])
+            if 'pbs.twimg.com/media/' in purl and 'name=' not in purl:
+                sep = '&' if '?' in purl else '?'
+                purl = f'{purl}{sep}name=orig'
+            items.append(MediaItem(url=purl, kind='image', ext='.jpg', width=w, height=h))
+            if not thumb_url:
+                thumb_url = purl
+
+    return items, thumb_url, duration
+
+
+def _extract_embedded_status_id(tweet: dict) -> Optional[str]:
+    """Extract a linked `x.com/<user>/status/<id>` target from tweet URL entities (e.g. reused `/video/1`)."""
+    urls = ((tweet.get('legacy') or {}).get('entities') or {}).get('urls') or []
+    for ent in urls:
+        if not isinstance(ent, dict):
+            continue
+        expanded = str(ent.get('expanded_url') or ent.get('url') or '').strip()
+        if not expanded:
+            continue
+        eu = urlsplit(expanded)
+        ehost = (eu.hostname or '').lower().removeprefix('www.').removeprefix('m.').removeprefix('mobile.')
+        if ehost not in ('x.com', 'twitter.com'):
+            continue
+        m = _TW_STATUS_RE.match(eu.path)
+        if m:
+            return m.group(2)
+    return None
+
+
+def _twitter_created_to_yyyymmdd(created_at: object) -> str:
+    if not isinstance(created_at, str) or not created_at.strip():
+        return ''
+    try:
+        parsed = dt.datetime.strptime(created_at.strip(), '%a %b %d %H:%M:%S %z %Y')
+        return parsed.strftime('%Y%m%d')
+    except ValueError:
+        return ''
+
+
+def _unavailable_reason_error(reason: str, *, is_origin: bool = False) -> TwitterAccessError:
+    r = (reason or '').strip().lower()
+    if r == 'suspended':
+        return TwitterAccessError(
+            'Автор оригинального видео в X заблокирован, ролик удалён с серверов X.'
+            if is_origin else 'Аккаунт автора в X заблокирован, публикация недоступна.'
+        )
+    if r in ('bouncedeleted', 'deleted'):
+        return TwitterAccessError(
+            'Оригинальное видео удалено в X.' if is_origin else 'Публикация удалена в X.'
+        )
+    if r == 'protected':
+        return TwitterAccessError(
+            'Оригинальный аккаунт в X закрытый. Бот скачивает только публичные публикации.'
+            if is_origin else 'Аккаунт в X закрытый. Бот скачивает только публичные публикации.'
+        )
+    return TwitterAccessError(
+        'Оригинальное видео недоступно или удалено в X.'
+        if is_origin else 'Публикация удалена или недоступна в X.'
+    )
+
+
+def _extract_twitter_graphql_sync(
+    tid: str,
+    cookies: Path,
+    *,
+    proxy: str = '',
+    allow_protected: bool = False,
+) -> tuple[Optional[ExtractedPost], bool, bool]:
+    """Run authenticated X GraphQL lookup using yt-dlp's up-to-date TwitterIE.
+
+    Returns `(post_or_None, is_protected, verified_public)`.
+    Raises `TwitterAccessError` for definitively inaccessible/protected/suspended tweets.
+    """
+    import yt_dlp
+    from yt_dlp.extractor.twitter import TwitterIE
+
+    with tempfile.TemporaryDirectory(prefix='instasaver_xck_') as tmpdir:
+        jar = Path(tmpdir) / 'twitter.cookies'
+        shutil.copyfile(cookies, jar)
+        jar.chmod(0o600)
+        opts = {
+            'cookiefile': str(jar),
+            'quiet': True,
+            'no_warnings': True,
+            'ignoreconfig': True,
+            'socket_timeout': 15,
+            'proxy': proxy or '',
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ie = TwitterIE(ydl)
+            if not ie.is_logged_in:
+                COOKIE_HEALTH.mark_bad(cookies)
+                return None, False, False
+
+            def _fetch_raw(tweet_id: str) -> dict:
+                try:
+                    raw = ie._call_graphql_api(ie._GRAPHQL_ENDPOINT, tweet_id)
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if 'not authorized' in msg or 'protected' in msg:
+                        raise TwitterAccessError(
+                            'Аккаунт в X закрытый. Бот скачивает только публичные публикации.'
+                        ) from None
+                    if 'could not authenticate you' in msg or 'bad authentication data' in msg:
+                        COOKIE_HEALTH.mark_bad(cookies)
+                        return {'__auth_dead__': True}
+                    raise
+                return raw if isinstance(raw, dict) else {}
+
+            raw = _fetch_raw(tid)
+            if raw.get('__auth_dead__'):
+                return None, False, False
+
+            res = (raw.get('tweetResult') or {}).get('result')
+            if not isinstance(res, dict) or not res:
+                raise TwitterAccessError('Публикация удалена или недоступна в X.')
+
+            typename = str(res.get('__typename') or '')
+            if typename in ('TweetUnavailable', 'TweetTombstone'):
+                reason = str(res.get('reason') or '')
+                if reason.lower() == 'nsfwloggedout':
+                    return None, False, False
+                raise _unavailable_reason_error(reason, is_origin=False)
+
+            tweet = _unwrap_tweet_result(res)
+            handle, name, prot_flag = _tweet_user_info(tweet)
+            if prot_flag is not False and not allow_protected:
+                raise TwitterAccessError('Аккаунт в X закрытый. Бот скачивает только публичные публикации.')
+
+            COOKIE_HEALTH.mark_good(cookies)
+            items, thumb_url, duration = _parse_graphql_media(tweet)
+            any_protected = bool(prot_flag)
+            all_verified_public = prot_flag is False
+
+            # 0) Retweeted status media fallback (fail-closed on original author)
+            if not items:
+                rt_res = ((tweet.get('legacy') or {}).get('retweeted_status_result') or {}).get('result')
+                if isinstance(rt_res, dict) and rt_res.get('__typename') not in ('TweetUnavailable', 'TweetTombstone'):
+                    rt_tweet = _unwrap_tweet_result(rt_res)
+                    _, _, rt_prot = _tweet_user_info(rt_tweet)
+                    if rt_prot is not False and not allow_protected:
+                        raise TwitterAccessError('Аккаунт в X закрытый. Бот скачивает только публичные публикации.')
+                    rt_items, rt_thumb, rt_dur = _parse_graphql_media(rt_tweet)
+                    if rt_items:
+                        items, thumb_url, duration = rt_items, rt_thumb, rt_dur
+                        any_protected = any_protected or bool(rt_prot)
+                        all_verified_public = all_verified_public and (rt_prot is False)
+
+            # 1) Quoted tweet media fallback
+            if not items:
+                q_res = (tweet.get('quoted_status_result') or {}).get('result')
+                if isinstance(q_res, dict) and q_res.get('__typename') not in ('TweetUnavailable', 'TweetTombstone'):
+                    q_tweet = _unwrap_tweet_result(q_res)
+                    _, _, q_prot = _tweet_user_info(q_tweet)
+                    if q_prot is not False and not allow_protected:
+                        raise TwitterAccessError('Аккаунт в X закрытый. Бот скачивает только публичные публикации.')
+                    q_items, q_thumb, q_dur = _parse_graphql_media(q_tweet)
+                    if q_items:
+                        items, thumb_url, duration = q_items, q_thumb, q_dur
+                        any_protected = any_protected or bool(q_prot)
+                        all_verified_public = all_verified_public and (q_prot is False)
+
+            # 2) Single-hop embedded /video/1 status URL fallback (common on repost/aggregator accounts)
+            if not items:
+                inner_tid = _extract_embedded_status_id(tweet)
+                if inner_tid and inner_tid != tid:
+                    inner_raw = _fetch_raw(inner_tid)
+                    if inner_raw.get('__auth_dead__'):
+                        return None, any_protected, False
+                    inner_res = (inner_raw.get('tweetResult') or {}).get('result')
+                    if not isinstance(inner_res, dict) or not inner_res:
+                        raise TwitterAccessError('Оригинальное видео удалено или недоступно в X.')
+                    inner_type = str(inner_res.get('__typename') or '')
+                    if inner_type in ('TweetUnavailable', 'TweetTombstone'):
+                        reason = str(inner_res.get('reason') or '')
+                        if reason.lower() == 'nsfwloggedout':
+                            return None, any_protected, False
+                        raise _unavailable_reason_error(reason, is_origin=True)
+                    inner_tweet = _unwrap_tweet_result(inner_res)
+                    _, _, inner_prot = _tweet_user_info(inner_tweet)
+                    if inner_prot is not False and not allow_protected:
+                        raise TwitterAccessError(
+                            'Оригинальный аккаунт в X закрытый. Бот скачивает только публичные публикации.'
+                        )
+                    inner_items, inner_thumb, inner_dur = _parse_graphql_media(inner_tweet)
+                    if inner_items:
+                        items, thumb_url, duration = inner_items, inner_thumb, inner_dur
+                        any_protected = any_protected or bool(inner_prot)
+                        all_verified_public = all_verified_public and (inner_prot is False)
+                    else:
+                        all_verified_public = all_verified_public and (inner_prot is False)
+
+            if not items:
+                # Only permit downstream yt-dlp/gallery-dl cookie fallback if outer tweet has no unverified nested targets
+                has_unverified_nested = bool(
+                    (tweet.get('quoted_status_result') or {}).get('result')
+                    or ((tweet.get('legacy') or {}).get('retweeted_status_result') or {}).get('result')
+                ) and not all_verified_public
+                return None, any_protected, (all_verified_public and not has_unverified_nested)
+
+            legacy = tweet.get('legacy') or {}
+            full_text = str(legacy.get('full_text') or '').strip()
+            views_raw = (tweet.get('views') or {}).get('count')
+            try:
+                view_count = int(views_raw) if views_raw is not None else None
+            except (TypeError, ValueError):
+                view_count = None
+            meta = {
+                'id': str(tweet.get('rest_id') or tid),
+                'uploader_id': handle,
+                'uploader': name or handle,
+                'title': full_text[:120],
+                'description': full_text,
+                'like_count': legacy.get('favorite_count'),
+                'view_count': view_count,
+                'comment_count': legacy.get('reply_count'),
+                'duration': duration,
+                'upload_date': _twitter_created_to_yyyymmdd(legacy.get('created_at')),
+                'thumbnail': thumb_url,
+            }
+            post = ExtractedPost(
+                engine='x_graphql_auth',
+                site='twitter',
+                items=items,
+                metadata=meta,
+                thumbnail_url=thumb_url,
+            )
+            return post, any_protected, all_verified_public
+
+
+async def extract_twitter_graphql(
+    url: str,
+    cookies: Path,
+    *,
+    proxy: str = '',
+    allow_protected: bool = False,
+) -> tuple[Optional[ExtractedPost], bool, bool]:
+    """Authenticated X/Twitter GraphQL extractor for age-restricted 18+ videos & photos.
+
+    Strictly verifies author `protected` status before returning media when `allow_protected=False`.
+    Returns `(ExtractedPost | None, is_protected, verified_public)`.
+    """
+    u = urlsplit(url)
+    host = (u.hostname or '').lower().removeprefix('www.').removeprefix('m.').removeprefix('mobile.')
+    if host not in ('x.com', 'twitter.com'):
+        return None, False, False
+    m = _TW_STATUS_RE.match(u.path)
+    if not m:
+        return None, False, False
+    tid = m.group(2)
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _extract_twitter_graphql_sync,
+                tid,
+                cookies,
+                proxy=proxy,
+                allow_protected=allow_protected,
+            ),
+            timeout=25.0,
+        )
+    except TwitterAccessError:
+        raise
+    except AttributeError as exc:
+        log.warning('yt-dlp TwitterIE internal API changed during X GraphQL extract (%s): %s', tid, exc)
+        return None, False, False
+    except Exception as exc:
+        log.info('Authenticated X GraphQL extract failed for %s: %s', tid, exc)
+        return None, False, False
 
 
 async def extract_tiktok_tikwm(url: str, pool: HttpPool) -> Optional[ExtractedPost]:
