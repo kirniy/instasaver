@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 from .extractors import (
     COOKIE_HEALTH,
+    IG_MIRROR_EXTRACTORS,
     ExtractedPost,
     MediaItem,
     TwitterAccessError,
@@ -29,9 +30,12 @@ from .extractors import (
     extract_tiktok_tikwm,
     extract_twitter,
     extract_twitter_graphql,
+    ig_direct_in_cooldown,
     is_short_or_share_url,
     normalize_social_url,
     parse_instagram_shortcode,
+    resolve_instagram_share_via_mirrors,
+    trip_ig_direct_cooldown,
 )
 from .fast_dl import MAX_BYTES, download_many_fast, download_url_fast, fetch_thumbnail_fast
 from .mp4fast import fast_probe_mp4
@@ -433,6 +437,7 @@ async def _ytdlp_inproc(
     host = (urlsplit(url).hostname or '').lower().removeprefix('www.').removeprefix('m.')
     is_yt = host in ('youtube.com', 'youtu.be') or host.endswith('.youtube.com')
     is_tw = host in ('x.com', 'twitter.com')
+    is_ig = host in ('instagram.com', 'instagr.am')
     loop = asyncio.get_running_loop()
 
     jar: Optional[Path] = None
@@ -523,6 +528,8 @@ async def _ytdlp_inproc(
         raise asyncio.CancelledError() from None
     except Exception as exc:
         raw = str(exc)
+        if is_ig and any(k in raw.lower() for k in ('429', 'too many requests', 'rate-limit', 'please wait a few minutes')):
+            trip_ig_direct_cooldown(180.0, reason='ytdlp 429')
         if cookies and _is_auth_failure(raw, is_twitter=is_tw):
             COOKIE_HEALTH.mark_bad(cookies)
         raise DownloadError(friendly_error(raw)) from None
@@ -933,6 +940,8 @@ async def gallery(url, folder, proxy, progress, cookies=None):
     )
     if code or not files:
         gal_host = (urlsplit(url).hostname or '').lower().removeprefix('www.').removeprefix('m.').removeprefix('mobile.')
+        if gal_host in ('instagram.com', 'instagr.am') and any(k in raw.lower() for k in ('429', 'too many requests', 'please wait a few minutes')):
+            trip_ig_direct_cooldown(180.0, reason='gallery-dl 429')
         if cookies and _is_auth_failure(raw, is_twitter=gal_host in ('x.com', 'twitter.com')):
             COOKIE_HEALTH.mark_bad(cookies)
         raise DownloadError(friendly_error(raw))
@@ -990,6 +999,9 @@ async def fetch_media_turbo(
         work_url = normalize_social_url(url)
         if is_short_or_share_url(work_url):
             work_url = normalize_social_url(await active_pool.resolve_redirect(work_url))
+            if (urlsplit(work_url).hostname or '').lower().removeprefix('www.').removeprefix('m.') in ('instagram.com', 'instagr.am'):
+                if not parse_instagram_shortcode(work_url) and '/share/' in (urlsplit(work_url).path or '').lower():
+                    work_url = normalize_social_url(await resolve_instagram_share_via_mirrors(work_url, active_pool))
         if cookie_resolver is not None:
             cookies = cookie_resolver(work_url) or cookies
 
@@ -1061,7 +1073,61 @@ async def fetch_media_turbo(
             except DownloadError as exc:
                 if 'больше 20' in str(exc) or 'большой' in str(exc):
                     raise
-                log.info('Native engine %s download failed (%s); cascading to yt-dlp', native_post.engine, exc)
+                log.info('Native engine %s download failed (%s); cascading', native_post.engine, exc)
+
+        # 2.2 Instagram resilient multi-tier fallback:
+        #   a) optional secondary egress proxy (IG_FALLBACK_PROXY) if configured
+        #   b) 3 independent distributed public mirrors (fxinstagram -> uuinstagram -> kkinstagram)
+        #      running on separate IP pools so direct-IP 429 blocks never break user downloads!
+        ig_mirrors_tried = False
+        if is_ig and parse_instagram_shortcode(work_url):
+            ig_fb_proxy = os.getenv('IG_FALLBACK_PROXY', '').strip()
+            if ig_fb_proxy:
+                fb_pool = HttpPool(ig_fb_proxy)
+                try:
+                    t_fb = time.monotonic()
+                    fb_post = await extract_instagram(work_url, fb_pool, ignore_cooldown=True)
+                    if fb_post is not None:
+                        t_dl_fb = time.monotonic()
+                        files, thumb = await _materialize_post(fb_post, folder, fb_pool, progress)
+                        return FetchResult(
+                            files=files, engine=f'{fb_post.engine}_proxy', private=False, resolved_url=work_url,
+                            extract_s=time.monotonic() - t_fb, download_s=time.monotonic() - t_dl_fb,
+                            thumb_path=thumb,
+                        )
+                except DownloadError as exc:
+                    if 'больше 20' in str(exc) or 'большой' in str(exc):
+                        raise
+                    log.info('Instagram fallback proxy failed (%s); trying public mirrors', exc)
+                finally:
+                    await fb_pool.close()
+
+            ig_mirrors_tried = True
+            for mirror_name, mirror_fn in IG_MIRROR_EXTRACTORS:
+                t_m_ext = time.monotonic()
+                try:
+                    m_post = await mirror_fn(work_url, active_pool)
+                except Exception as exc:
+                    log.info('Instagram mirror %s extract error (%s)', mirror_name, exc)
+                    continue
+                if m_post is None:
+                    continue
+                m_ext_s = time.monotonic() - t_m_ext
+                t_m_dl = time.monotonic()
+                try:
+                    files, thumb = await _materialize_post(m_post, folder, active_pool, progress)
+                    return FetchResult(
+                        files=files, engine=m_post.engine, private=False, resolved_url=work_url,
+                        extract_s=m_ext_s, download_s=time.monotonic() - t_m_dl, thumb_path=thumb,
+                    )
+                except DownloadError as exc:
+                    if 'больше 20' in str(exc) or 'большой' in str(exc):
+                        raise
+                    log.info('Instagram mirror %s download failed (%s); trying next mirror', mirror_name, exc)
+                    for stale in list(folder.glob('media*')) + list(folder.glob('0*_*')):
+                        with contextlib.suppress(OSError):
+                            if stale.is_file():
+                                stale.unlink()
 
         # 2.5 Authenticated X/Twitter GraphQL fast-path for age-restricted 18+ posts
         # (runs only after anonymous fxtwitter/vxtwitter failed; rejects protected accounts for non-owners)
@@ -1131,7 +1197,14 @@ async def fetch_media_turbo(
         else:
             cookie_plan = [None]
 
-        last_err = None
+        # When Instagram direct IP is in 429 cooldown and all mirrors already tried, skip pointless anonymous
+        # hammering against instagram.com (still allow owner's authenticated cookies if present).
+        last_err: Optional[DownloadError] = None
+        if is_ig and ig_mirrors_tried and ig_direct_in_cooldown():
+            cookie_plan = [jar for jar in cookie_plan if jar is not None]
+            if not cookie_plan:
+                last_err = DownloadError('Площадка временно ограничила скачивания. Попробуйте через несколько минут.')
+
         for idx, jar in enumerate(cookie_plan):
             try:
                 files, thumb, ext_s, dl_s = await _ytdlp_inproc(
@@ -1146,7 +1219,7 @@ async def fetch_media_turbo(
                 if 'большой' in str(exc) or 'эфир' in str(exc):
                     raise
                 # Retry anonymous with Chrome impersonate once before burning cookies
-                if jar is None and not is_ig:
+                if jar is None and not (is_ig and ig_direct_in_cooldown()):
                     try:
                         files, thumb, ext_s, dl_s = await _ytdlp_inproc(
                             work_url, folder, proxy, active_pool, progress, None,
@@ -1157,7 +1230,8 @@ async def fetch_media_turbo(
                             extract_s=ext_s, download_s=dl_s, thumb_path=thumb,
                         )
                     except DownloadError as exc2:
-                        last_err = exc2
+                        if 'не получилось скачать материал' not in str(exc2).lower():
+                            last_err = exc2
                 if idx < len(cookie_plan) - 1:
                     await progress('Пробую другим способом…')
 
@@ -1181,6 +1255,8 @@ async def fetch_media_turbo(
         if is_gallery_host or (last_err and ('не поддерживается' in str(last_err).lower() or 'не получилось' in str(last_err).lower())):
             gal_cookies = cookies if (COOKIE_HEALTH.is_healthy(cookies) and (not is_tw or tw_cookie_allowed)) else None
             gal_plan = [None, gal_cookies] if gal_cookies is not None else [None]
+            if is_ig and ig_mirrors_tried and ig_direct_in_cooldown():
+                gal_plan = [jar for jar in gal_plan if jar is not None]
             for jar in gal_plan:
                 t_g = time.monotonic()
                 try:
@@ -1190,7 +1266,9 @@ async def fetch_media_turbo(
                         resolved_url=work_url, download_s=time.monotonic() - t_g,
                     )
                 except DownloadError as g_err:
-                    last_err = g_err
+                    # Never overwrite a specific rate-limit / deleted / auth error with a generic fallback error
+                    if last_err is None or 'не получилось скачать материал' not in str(g_err).lower():
+                        last_err = g_err
 
         # 6. Paywall/article text resolver (ladder -> FlareSolverr -> freedium -> r.jina.ai)
         if paywall.looks_like_article(work_url) and paywall.paywall_services_configured():

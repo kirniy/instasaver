@@ -35,7 +35,9 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
+
+import aiohttp
 
 from .net import HttpPool, validate_url
 
@@ -46,6 +48,61 @@ _IG_APP_ID = '936619743392459'
 _IG_POLARIS_DOC_ID = '27130156389949648'
 _IG_LSD_TTL = 1800.0
 _IG_LSD_STATE: dict[str, object] = {'token': '', 'expires': 0.0}
+_IG_DIRECT_COOLDOWN_UNTIL: float = 0.0
+_IG_MIRROR_HEADERS: dict[str, str] = {
+    'User-Agent': 'TelegramBot (like TwitterBot)',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+}
+_IG_RATE_LIMIT_TEXT_MARKERS = (
+    'too many requests', 'rate limit', 'please wait a few minutes',
+)
+_IG_ALLOWED_MEDIA_HOSTS = frozenset({
+    'fbcdn.net', 'cdninstagram.com',
+    'fxinstagram.com', 'www.fxinstagram.com',
+    'uuinstagram.com', 'www.uuinstagram.com',
+    'kkinstagram.com', 'www.kkinstagram.com',
+})
+
+
+def ig_direct_in_cooldown() -> bool:
+    return time.monotonic() < _IG_DIRECT_COOLDOWN_UNTIL
+
+
+def trip_ig_direct_cooldown(seconds: float = 180.0, reason: str = '') -> None:
+    global _IG_DIRECT_COOLDOWN_UNTIL
+    until = time.monotonic() + max(10.0, float(seconds))
+    if until > _IG_DIRECT_COOLDOWN_UNTIL:
+        _IG_DIRECT_COOLDOWN_UNTIL = until
+        log.warning('Instagram direct IP cooldown activated for %.0fs (%s)', seconds, reason or '429')
+
+
+def clear_ig_direct_cooldown(only_if_before: Optional[float] = None) -> None:
+    global _IG_DIRECT_COOLDOWN_UNTIL
+    if only_if_before is not None and _IG_DIRECT_COOLDOWN_UNTIL > only_if_before:
+        return
+    _IG_DIRECT_COOLDOWN_UNTIL = 0.0
+
+
+def _looks_like_ig_rate_limit(status_code: int, body: str = '', parsed_json: Optional[dict] = None) -> bool:
+    if status_code == 429:
+        return True
+    if isinstance(parsed_json, dict):
+        for err in (parsed_json.get('errors') or []):
+            if isinstance(err, dict):
+                if err.get('code') == 1675004:
+                    return True
+                msg = str(err.get('message') or '').lower()
+                if any(m in msg for m in _IG_RATE_LIMIT_TEXT_MARKERS):
+                    return True
+        if parsed_json.get('status') == 'fail':
+            msg = str(parsed_json.get('message') or '').lower()
+            if any(m in msg for m in _IG_RATE_LIMIT_TEXT_MARKERS):
+                return True
+        return False
+    if status_code == 200:
+        return False
+    low = (body or '')[:800].lower()
+    return any(m in low for m in _IG_RATE_LIMIT_TEXT_MARKERS)
 
 _IG_CODE_RE = re.compile(
     r'^/(?:[A-Za-z0-9_.]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,45})(?:/|$)'
@@ -146,7 +203,12 @@ def shortcode_to_media_id(shortcode: str) -> str:
 def parse_instagram_shortcode(url: str) -> Optional[str]:
     u = urlsplit(url)
     host = (u.hostname or '').lower().removeprefix('www.').removeprefix('m.')
-    if host not in ('instagram.com', 'instagr.am', 'ddinstagram.com', 'kkinstagram.com'):
+    if host not in (
+        'instagram.com', 'instagr.am', 'ddinstagram.com',
+        'kkinstagram.com', 'fxinstagram.com', 'uuinstagram.com',
+    ):
+        return None
+    if _IG_SHARE_RE.match(u.path):
         return None
     m = _IG_CODE_RE.match(u.path)
     return m.group(1) if m else None
@@ -177,6 +239,8 @@ def normalize_social_url(url: str) -> str:
         'twittpr.com': 'x.com',
         'ddinstagram.com': 'www.instagram.com',
         'kkinstagram.com': 'www.instagram.com',
+        'fxinstagram.com': 'www.instagram.com',
+        'uuinstagram.com': 'www.instagram.com',
         'eeinstagram.com': 'www.instagram.com',
         'vxtiktok.com': 'www.tiktok.com',
         'tnktok.com': 'www.tiktok.com',
@@ -371,7 +435,7 @@ def _parse_embed_context(html_text: str) -> Optional[dict]:
     return None
 
 
-async def _get_ig_lsd(pool: HttpPool, shortcode: str) -> str:
+async def _get_ig_lsd(pool: HttpPool, shortcode: str, *, track_cooldown: bool = True) -> str:
     now = time.monotonic()
     if _IG_LSD_STATE['token'] and float(_IG_LSD_STATE['expires']) > now:
         return str(_IG_LSD_STATE['token'])
@@ -389,6 +453,10 @@ async def _get_ig_lsd(pool: HttpPool, shortcode: str) -> str:
                 discard_cookies=True,
                 timeout=10,
             )
+            if _looks_like_ig_rate_limit(r.status_code, r.text if r.status_code != 200 else ''):
+                if track_cooldown:
+                    trip_ig_direct_cooldown(180.0, reason=f'lsd HTTP {r.status_code}')
+                return 'AVqbxe3J_YA'
             m = (
                 re.search(r'"LSD",\[\],\{"token":"([^"]+)"\}', r.text)
                 or re.search(r'\\"LSD\\",\[\],\{\\"token\\":\\"([^"\\]+)\\"\}', r.text)
@@ -403,11 +471,13 @@ async def _get_ig_lsd(pool: HttpPool, shortcode: str) -> str:
     return 'AVqbxe3J_YA'
 
 
-async def _ig_polaris(pool: HttpPool, shortcode: str) -> Optional[ExtractedPost]:
+async def _ig_polaris(pool: HttpPool, shortcode: str, *, track_cooldown: bool = True) -> Optional[ExtractedPost]:
     media_id = shortcode_to_media_id(shortcode)
     if not media_id:
         return None
-    lsd = await _get_ig_lsd(pool, shortcode)
+    lsd = await _get_ig_lsd(pool, shortcode, track_cooldown=track_cooldown)
+    if track_cooldown and ig_direct_in_cooldown():
+        return None
     try:
         r = await pool.curl.post(
             'https://www.instagram.com/api/graphql',
@@ -431,10 +501,16 @@ async def _ig_polaris(pool: HttpPool, shortcode: str) -> Optional[ExtractedPost]
             timeout=10,
         )
         if r.status_code != 200:
+            if _looks_like_ig_rate_limit(r.status_code, r.text) and track_cooldown:
+                trip_ig_direct_cooldown(180.0, reason=f'polaris HTTP {r.status_code}')
             if r.status_code in (401, 403):
                 _IG_LSD_STATE['expires'] = 0.0
             return None
         j = r.json()
+        if _looks_like_ig_rate_limit(r.status_code, '', parsed_json=j):
+            if track_cooldown:
+                trip_ig_direct_cooldown(180.0, reason='polaris graphql rate-limit')
+            return None
     except Exception:
         return None
 
@@ -507,7 +583,7 @@ async def _ig_polaris(pool: HttpPool, shortcode: str) -> Optional[ExtractedPost]
     )
 
 
-async def _ig_embed(pool: HttpPool, shortcode: str) -> Optional[ExtractedPost]:
+async def _ig_embed(pool: HttpPool, shortcode: str, *, track_cooldown: bool = True) -> Optional[ExtractedPost]:
     try:
         r = await pool.curl.get(
             f'https://www.instagram.com/p/{shortcode}/embed/captioned/',
@@ -515,6 +591,10 @@ async def _ig_embed(pool: HttpPool, shortcode: str) -> Optional[ExtractedPost]:
             discard_cookies=True,
             timeout=10,
         )
+        if _looks_like_ig_rate_limit(r.status_code, r.text if r.status_code != 200 else ''):
+            if track_cooldown:
+                trip_ig_direct_cooldown(180.0, reason=f'embed HTTP {r.status_code}')
+            return None
         if r.status_code != 200:
             return None
         # Also opportunistically refresh LSD token from this response
@@ -609,28 +689,394 @@ async def _ig_embed(pool: HttpPool, shortcode: str) -> Optional[ExtractedPost]:
     )
 
 
-async def extract_instagram(url: str, pool: HttpPool) -> Optional[ExtractedPost]:
-    """Race Polaris Logged-Out GraphQL and Embed/Captioned in parallel (~250-450 ms, zero cookies)."""
+async def extract_instagram(
+    url: str,
+    pool: HttpPool,
+    *,
+    ignore_cooldown: bool = False,
+) -> Optional[ExtractedPost]:
+    """Sequential direct Instagram extraction (Polaris GraphQL -> Embed/Captioned) with 429 cooldown.
+
+    Runs sequentially instead of firing both endpoints on every link to cut direct Instagram IP
+    request volume by ~50-66% and avoid triggering datacenter 429 blocks.
+    """
     shortcode = parse_instagram_shortcode(url)
     if not shortcode:
         return None
-    pol_res, emb_res = await asyncio.gather(
-        _ig_polaris(pool, shortcode),
-        _ig_embed(pool, shortcode),
-        return_exceptions=True,
-    )
-    pol = pol_res if isinstance(pol_res, ExtractedPost) else None
-    emb = emb_res if isinstance(emb_res, ExtractedPost) else None
+    track = not ignore_cooldown
+    if track and ig_direct_in_cooldown():
+        return None
+
+    started_at = time.monotonic()
+    pol = await _ig_polaris(pool, shortcode, track_cooldown=track)
     if pol is not None:
-        # Enrich any missing fields from embed
-        if emb is not None:
-            for k in ('description', 'like_count', 'comment_count', 'view_count', 'duration', 'upload_date', 'thumbnail'):
-                if not pol.metadata.get(k) and emb.metadata.get(k):
-                    pol.metadata[k] = emb.metadata[k]
-            if not pol.thumbnail_url and emb.thumbnail_url:
-                pol.thumbnail_url = emb.thumbnail_url
+        if track:
+            clear_ig_direct_cooldown(only_if_before=started_at)
         return pol
-    return emb
+    if track and ig_direct_in_cooldown():
+        return None
+
+    emb = await _ig_embed(pool, shortcode, track_cooldown=track)
+    if emb is not None:
+        if track:
+            clear_ig_direct_cooldown(only_if_before=started_at)
+        return emb
+    return None
+
+
+def _ig_path_kind(url: str) -> str:
+    p = (urlsplit(url).path or '').lower()
+    if '/reel/' in p or '/reels/' in p:
+        return 'reel'
+    return 'p'
+
+
+def _parse_og_metas(html_text: str) -> dict[str, str]:
+    """Parse `<meta property/name=... content=...>` tags in either attribute order."""
+    out: dict[str, str] = {}
+    if not html_text:
+        return out
+    for tag_m in re.finditer(r'<meta\b[^>]{1,2000}>', html_text, re.I):
+        tag = tag_m.group(0)
+        km = re.search(r'(?:property|name)\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', tag, re.I)
+        vm = re.search(r'content\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', tag, re.I)
+        if not km or not vm:
+            continue
+        k = (km.group(1) or km.group(2) or '').strip().lower()
+        v = html_mod.unescape((vm.group(1) if vm.group(1) is not None else vm.group(2)) or '').strip()
+        if k and k not in out and v:
+            out[k] = v
+    return out
+
+
+def _parse_mirror_author(title: str) -> tuple[str, str]:
+    s = (title or '').strip()
+    if not s:
+        return '', ''
+    m = re.search(r'\(@([A-Za-z0-9._]{1,60})\)', s)
+    if m:
+        handle = m.group(1)
+        full = re.sub(r'\s*\(@[A-Za-z0-9._]{1,60}\)\s*', '', s).strip()
+        return handle, full or handle
+    m2 = re.match(r'^@([A-Za-z0-9._]{1,60})$', s)
+    if m2:
+        return m2.group(1), m2.group(1)
+    return '', s
+
+
+def _iso_to_yyyymmdd(raw: str) -> str:
+    m = re.match(r'^(\d{4})-(\d{2})-(\d{2})', (raw or '').strip())
+    return f'{m.group(1)}{m.group(2)}{m.group(3)}' if m else ''
+
+
+def _is_ig_media_cdn_url(url: str, *, allow_mirrors: bool = False) -> bool:
+    if not url or not url.startswith(('http://', 'https://')):
+        return False
+    u = urlsplit(url)
+    host = (u.hostname or '').lower()
+    if not host or host in ('instagram.com', 'www.instagram.com', 'm.instagram.com'):
+        return False
+    if host.endswith(('.fbcdn.net', '.cdninstagram.com')) or host in ('fbcdn.net', 'cdninstagram.com'):
+        return True
+    if allow_mirrors and host in _IG_ALLOWED_MEDIA_HOSTS:
+        return True
+    return False
+
+
+def _guess_ig_cdn_kind(url: str, *, default_kind: str = 'video') -> tuple[str, str]:
+    p = (urlsplit(url).path or '').lower()
+    if p.endswith('.mp4') or '/o1/v/' in p or '/v/t2/' in p or '/v/t50.' in p or '/video/' in p or '/videos/' in p:
+        return 'video', '.mp4'
+    if p.endswith(('.jpg', '.jpeg', '.png', '.webp')) or '/v/t51.' in p or '/images/' in p:
+        return 'image', '.jpg'
+    return ('video', '.mp4') if default_kind == 'video' else ('image', '.jpg')
+
+
+def _build_mirror_post(
+    engine: str,
+    shortcode: str,
+    metas: dict[str, str],
+    base_url: str,
+    *,
+    expect_video: bool = False,
+    items_override: Optional[list[MediaItem]] = None,
+    extra_headers: Optional[dict[str, str]] = None,
+) -> Optional[ExtractedPost]:
+    hdrs = dict(extra_headers or _IG_MIRROR_HEADERS)
+    items: list[MediaItem] = list(items_override or [])
+
+    og_vid = metas.get('og:video:secure_url') or metas.get('og:video') or metas.get('twitter:player:stream') or ''
+    og_img = metas.get('og:image:secure_url') or metas.get('og:image') or metas.get('twitter:image') or ''
+    if og_img in ('0', 'null', 'none'):
+        og_img = ''
+    if og_vid in ('0', 'null', 'none'):
+        og_vid = ''
+
+    vid_url = urljoin(base_url, og_vid) if og_vid else ''
+    img_url = urljoin(base_url, og_img) if og_img else ''
+    w = _safe_int(metas.get('og:video:width') or metas.get('twitter:player:width') or metas.get('og:image:width'))
+    h = _safe_int(metas.get('og:video:height') or metas.get('twitter:player:height') or metas.get('og:image:height'))
+
+    if not items:
+        is_video_card = (
+            expect_video
+            or metas.get('og:type', '').lower().startswith('video')
+            or metas.get('twitter:card', '').lower() == 'player'
+            or bool(vid_url)
+        )
+        if vid_url:
+            try:
+                vid_url = validate_url(vid_url)
+            except ValueError:
+                return None
+            if not _is_ig_media_cdn_url(vid_url, allow_mirrors=True):
+                return None
+            items.append(MediaItem(url=vid_url, kind='video', ext='.mp4', headers=hdrs, width=w, height=h))
+        elif is_video_card:
+            # Never deliver a static poster JPG for a Reel/video post when video URL is missing
+            return None
+        elif img_url and '/grid/' not in img_url:
+            try:
+                img_url = validate_url(img_url)
+            except ValueError:
+                return None
+            if not _is_ig_media_cdn_url(img_url, allow_mirrors=True):
+                return None
+            items.append(MediaItem(url=img_url, kind='image', ext='.jpg', headers=hdrs, width=w, height=h))
+
+    if not items:
+        return None
+
+    thumb_url = ''
+    if img_url and '/grid/' not in img_url:
+        try:
+            cand = validate_url(img_url)
+            if _is_ig_media_cdn_url(cand, allow_mirrors=True):
+                thumb_url = cand
+        except ValueError:
+            thumb_url = ''
+
+    handle, full_name = _parse_mirror_author(metas.get('og:title') or metas.get('twitter:title') or '')
+    desc = (metas.get('og:description') or metas.get('twitter:description') or '').strip()
+    meta = {
+        'id': shortcode,
+        'channel': handle,
+        'username': handle,
+        'uploader': full_name or handle,
+        'fullname': full_name,
+        'title': f'Post by {handle}' if handle else shortcode,
+        'description': desc,
+        'upload_date': _iso_to_yyyymmdd(metas.get('og:pubdate') or ''),
+        'thumbnail': thumb_url,
+    }
+    return ExtractedPost(
+        engine=engine, site='instagram', items=items, metadata=meta,
+        thumbnail_url=thumb_url, headers=hdrs,
+    )
+
+
+async def _resolve_mirror_redirect(pool: HttpPool, media_url: str) -> str:
+    """Resolve a single 302 from a mirror endpoint (e.g. uuinstagram `/videos/<sc>/1`) to direct CDN."""
+    try:
+        cur = validate_url(media_url)
+        async with pool.aio.get(
+            cur,
+            headers=_IG_MIRROR_HEADERS,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=8, connect=4),
+        ) as resp:
+            if resp.status in (301, 302, 303, 307, 308) and resp.headers.get('Location'):
+                loc = validate_url(urljoin(cur, resp.headers['Location']))
+                if _is_ig_media_cdn_url(loc):
+                    return loc
+    except Exception:
+        pass
+    return media_url
+
+
+async def _ig_mirror_fxinstagram(url: str, pool: HttpPool) -> Optional[ExtractedPost]:
+    """Distributed public mirror #1: FXinstagram (full author, caption, pubdate, 100% original MP4/JPG)."""
+    sc = parse_instagram_shortcode(url)
+    if not sc:
+        return None
+    pk = _ig_path_kind(url)
+    mirror_url = f'https://www.fxinstagram.com/{pk}/{sc}/'
+    try:
+        async with pool.aio.get(
+            validate_url(mirror_url),
+            headers=_IG_MIRROR_HEADERS,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=10, connect=5),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            body = await resp.text(errors='replace')
+    except Exception:
+        return None
+    metas = _parse_og_metas(body)
+    return _build_mirror_post('ig_fxinstagram', sc, metas, mirror_url, expect_video=(pk == 'reel'))
+
+
+async def _ig_mirror_uuinstagram(url: str, pool: HttpPool) -> Optional[ExtractedPost]:
+    """Distributed public mirror #2: UUInstagram / InstaFix (video, photo, & up to 20-slide carousel support)."""
+    sc = parse_instagram_shortcode(url)
+    if not sc:
+        return None
+    pk = _ig_path_kind(url)
+    mirror_url = f'https://www.uuinstagram.com/{pk}/{sc}/'
+    try:
+        async with pool.aio.get(
+            validate_url(mirror_url),
+            headers=_IG_MIRROR_HEADERS,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=10, connect=5),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            body = await resp.text(errors='replace')
+    except Exception:
+        return None
+
+    metas = _parse_og_metas(body)
+    items_override: list[MediaItem] = []
+
+    # Multi-slide carousel on InstaFix advertises `/grid/<sc>` as og:image -> expand individual slides!
+    og_img = metas.get('og:image') or ''
+    is_carousel_grid = f'/grid/{sc}' in og_img
+    if is_carousel_grid:
+        for idx in range(1, 21):
+            found_slide = False
+            for sub in ('videos', 'images'):
+                slide_url = f'https://www.uuinstagram.com/{sub}/{sc}/{idx}'
+                try:
+                    async with pool.aio.get(
+                        validate_url(slide_url),
+                        headers=_IG_MIRROR_HEADERS,
+                        allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=6, connect=4),
+                    ) as sr:
+                        if sr.status in (301, 302, 303, 307, 308) and sr.headers.get('Location'):
+                            loc = validate_url(urljoin(slide_url, sr.headers['Location']))
+                            if _is_ig_media_cdn_url(loc):
+                                k, ext = _guess_ig_cdn_kind(loc, default_kind='video' if sub == 'videos' else 'image')
+                                items_override.append(MediaItem(
+                                    url=loc, kind=k, ext=ext,
+                                    headers={'Referer': 'https://www.instagram.com/'},
+                                ))
+                                found_slide = True
+                                break
+                        elif sr.status == 200:
+                            ct = (sr.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+                            if ct.startswith('video/'):
+                                items_override.append(MediaItem(url=slide_url, kind='video', ext='.mp4', headers=_IG_MIRROR_HEADERS))
+                                found_slide = True
+                                break
+                            if ct.startswith('image/'):
+                                items_override.append(MediaItem(url=slide_url, kind='image', ext='.jpg', headers=_IG_MIRROR_HEADERS))
+                                found_slide = True
+                                break
+                except Exception:
+                    continue
+            if not found_slide:
+                break
+        if not items_override:
+            # Never fall back to InstaFix's low-res `/grid/` collage thumbnail for a carousel
+            return None
+
+    post = _build_mirror_post(
+        'ig_uuinstagram', sc, metas, mirror_url,
+        expect_video=(pk == 'reel'),
+        items_override=items_override or None,
+    )
+    if post is None:
+        return None
+    # Unwrap `/videos/<sc>/1` or `/images/<sc>/1` redirects straight to Meta CDN for full 6x parallel speed
+    for it in post.items:
+        if 'uuinstagram.com/' in it.url:
+            resolved = await _resolve_mirror_redirect(pool, it.url)
+            if resolved != it.url:
+                k, ext = _guess_ig_cdn_kind(resolved, default_kind=it.kind)
+                if pk == 'reel' and k != 'video':
+                    return None
+                it.url = resolved
+                it.kind = k
+                it.ext = ext
+                it.headers = {'Referer': 'https://www.instagram.com/'}
+    return post
+
+
+async def _ig_mirror_kkinstagram(url: str, pool: HttpPool) -> Optional[ExtractedPost]:
+    """Distributed public mirror #3: KKInstagram (instant 302 redirect straight to fbcdn/cdninstagram)."""
+    sc = parse_instagram_shortcode(url)
+    if not sc:
+        return None
+    pk = _ig_path_kind(url)
+    mirror_url = f'https://www.kkinstagram.com/{pk}/{sc}/'
+    try:
+        async with pool.aio.get(
+            validate_url(mirror_url),
+            headers=_IG_MIRROR_HEADERS,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=10, connect=5),
+        ) as resp:
+            if resp.status in (301, 302, 303, 307, 308) and resp.headers.get('Location'):
+                loc = validate_url(urljoin(mirror_url, resp.headers['Location']))
+                if not _is_ig_media_cdn_url(loc):
+                    return None
+                kind, ext = _guess_ig_cdn_kind(loc, default_kind='video' if pk == 'reel' else 'image')
+                if pk == 'reel' and kind != 'video':
+                    return None
+                ig_headers = {'Referer': 'https://www.instagram.com/'}
+                return ExtractedPost(
+                    engine='ig_kkinstagram',
+                    site='instagram',
+                    items=[MediaItem(url=loc, kind=kind, ext=ext, headers=ig_headers)],
+                    metadata={'id': sc, 'title': sc},
+                    headers=ig_headers,
+                )
+            if resp.status == 200:
+                body = await resp.text(errors='replace')
+                metas = _parse_og_metas(body)
+                return _build_mirror_post('ig_kkinstagram', sc, metas, mirror_url, expect_video=(pk == 'reel'))
+    except Exception:
+        return None
+    return None
+
+
+IG_MIRROR_EXTRACTORS = (
+    ('ig_fxinstagram', _ig_mirror_fxinstagram),
+    ('ig_uuinstagram', _ig_mirror_uuinstagram),
+    ('ig_kkinstagram', _ig_mirror_kkinstagram),
+)
+
+
+async def resolve_instagram_share_via_mirrors(url: str, pool: HttpPool) -> str:
+    """Resolve `instagram.com/share/...` via distributed mirrors when direct Instagram returns 429."""
+    u = urlsplit(url)
+    path = u.path or ''
+    if not _IG_SHARE_RE.match(path):
+        return url
+    for host in ('www.fxinstagram.com', 'www.uuinstagram.com', 'www.kkinstagram.com'):
+        try:
+            probe = validate_url(f'https://{host}{path}')
+            async with pool.aio.get(
+                probe,
+                headers=_IG_MIRROR_HEADERS,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=8, connect=4),
+            ) as resp:
+                if resp.status in (301, 302, 303, 307, 308) and resp.headers.get('Location'):
+                    loc = validate_url(urljoin(probe, resp.headers['Location']))
+                    if parse_instagram_shortcode(loc):
+                        return normalize_social_url(loc)
+                if resp.status == 200:
+                    metas = _parse_og_metas(await resp.text(errors='replace'))
+                    og_url = metas.get('og:url') or ''
+                    if og_url and parse_instagram_shortcode(og_url):
+                        return normalize_social_url(validate_url(og_url))
+        except Exception:
+            continue
+    return url
 
 
 async def extract_twitter(url: str, pool: HttpPool) -> Optional[ExtractedPost]:
