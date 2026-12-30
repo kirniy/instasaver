@@ -12,6 +12,8 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -138,11 +140,58 @@ def _ytdlp_cookie_header(raw_cookies: str, target_url: str) -> str:
 
 
 class DownloadError(Exception):
-    pass
+    def __init__(self, message: str, *, reason: str = 'generic', stage: str = '') -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.stage = stage
 
 
 class _YtdlpCancelled(Exception):
     pass
+
+
+class _YdlHandle:
+    """Thread-safe single-owner wrapper ensuring YoutubeDL is closed exactly once
+    on a worker thread (never blocking the asyncio loop and never leaked)."""
+
+    def __init__(self, ydl) -> None:
+        self._ydl = ydl
+        self._lock = threading.Lock()
+        self._closed = False
+        self._in_use = False
+
+    def acquire_for_download(self):
+        with self._lock:
+            if self._closed or self._in_use or self._ydl is None:
+                return None
+            self._in_use = True
+            return self._ydl
+
+    def finish_download_and_close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._in_use = False
+            ydl, self._ydl = self._ydl, None
+        self._close_ydl(ydl)
+
+    def close_if_idle(self) -> None:
+        with self._lock:
+            if self._closed or self._in_use:
+                return
+            self._closed = True
+            ydl, self._ydl = self._ydl, None
+        self._close_ydl(ydl)
+
+    @staticmethod
+    def _close_ydl(ydl) -> None:
+        if ydl is None:
+            return
+        try:
+            ydl.close()
+        except Exception as exc:
+            log.debug('YoutubeDL.close() failed (%s)', type(exc).__name__)
 
 
 @dataclass
@@ -212,25 +261,32 @@ async def run_process(args, cwd=None, timeout=1500, on_line=None, max_disk=None)
     return proc.returncode, '\n'.join(output)
 
 
-def friendly_error(raw: str) -> str:
+def classify_error(raw: str) -> tuple[str, str]:
     s = (raw or '').lower()
     if 'this post may not be comfortable for some audiences' in s:
-        return 'TikTok ограничил доступ к этой публикации по возрасту. Владельцу бота нужно обновить cookies авторизованного аккаунта TikTok.'
+        return (
+            'age_restricted',
+            'TikTok ограничил доступ к этой публикации по возрасту. Владельцу бота нужно обновить cookies авторизованного аккаунта TikTok.',
+        )
     if 'suspended' in s:
-        return 'Аккаунт автора заблокирован, публикация недоступна.'
+        return ('suspended', 'Аккаунт автора заблокирован, публикация недоступна.')
     if 'bouncedeleted' in s:
-        return 'Публикация удалена автором или площадкой.'
-    if any(x in s for x in ('sign in', 'login', 'cookies', 'authentication', 'confirm you’re not', "confirm you're not")):
-        return 'Площадка запросила вход или проверку аккаунта. Попробуйте позже или пришлите другую публичную ссылку.'
-    if any(x in s for x in ('private', 'not available', 'unavailable', 'removed', '404')):
-        return 'Материал удалён, закрыт или недоступен в регионе сервера.'
+        return ('deleted', 'Публикация удалена автором или площадкой.')
     if any(x in s for x in ('429', 'rate-limit', 'too many')):
-        return 'Площадка временно ограничила скачивания. Попробуйте через несколько минут.'
+        return ('rate_limit', 'Площадка временно ограничила скачивания. Попробуйте через несколько минут.')
+    if any(x in s for x in ('sign in', 'login', 'cookies', 'authentication', 'confirm you’re not', "confirm you're not")):
+        return ('auth', 'Площадка запросила вход или проверку аккаунта. Попробуйте позже или пришлите другую публичную ссылку.')
+    if any(x in s for x in ('private', 'not available', 'unavailable', 'removed', '404')):
+        return ('unavailable', 'Материал удалён, закрыт или недоступен в регионе сервера.')
     if 'unsupported url' in s:
-        return 'Этот сайт пока не поддерживается. Пришлите прямую ссылку на видео или публикацию.'
+        return ('unsupported', 'Этот сайт пока не поддерживается. Пришлите прямую ссылку на видео или публикацию.')
     if 'maximum' in s or 'larger than max' in s or 'file_too_large' in s:
-        return 'Файл слишком большой. Максимум 1,95 ГБ.'
-    return 'Не получилось скачать материал с этой площадки. Проверьте ссылку и попробуйте ещё раз.'
+        return ('too_large', 'Файл слишком большой. Максимум 1,95 ГБ.')
+    return ('generic', 'Не получилось скачать материал с этой площадки. Проверьте ссылку и попробуйте ещё раз.')
+
+
+def friendly_error(raw: str) -> str:
+    return classify_error(raw)[1]
 
 
 def _is_auth_failure(raw: str, *, is_twitter: bool = False) -> bool:
@@ -417,6 +473,59 @@ def _direct_http_format_ok(fmt: dict) -> bool:
     return True
 
 
+_YT_PROG_FORMAT = 'b[protocol=https][ext=mp4]/b[protocol=http][ext=mp4]/b[protocol=https]/b[protocol=http]'
+
+
+def _schedule_dir_cleanup(path: Path, worker_futs: Optional[list[asyncio.Future]] = None) -> None:
+    """Remove a temporary attempt directory only after ALL worker and close futures finish."""
+    pending = [f for f in (worker_futs or ()) if f is not None and not f.done()]
+    if not pending:
+        shutil.rmtree(path, ignore_errors=True)
+        return
+    remaining = [len(pending)]
+
+    def _on_done(_fut) -> None:
+        remaining[0] -= 1
+        if remaining[0] <= 0:
+            shutil.rmtree(path, ignore_errors=True)
+
+    for fut in pending:
+        fut.add_done_callback(_on_done)
+
+
+def _promote_attempt_outputs(
+    attempt_dir: Path,
+    folder: Path,
+    files: list[Path],
+    thumb: Optional[Path],
+) -> tuple[list[Path], Optional[Path]]:
+    """Move verified outputs, metadata JSON, and thumbnail from an isolated attempt directory
+    into the job folder before removing the temporary attempt directory."""
+    promoted_files: list[Path] = []
+    for src in files:
+        dest = folder / src.name
+        if dest.exists():
+            dest = folder / f'{src.stem}_{src.stat().st_ino}{src.suffix}'
+        src.rename(dest)
+        promoted_files.append(dest)
+
+    for meta in attempt_dir.glob('*.info.json'):
+        if meta.is_file():
+            with contextlib.suppress(OSError):
+                meta.rename(folder / meta.name)
+
+    promoted_thumb: Optional[Path] = None
+    if thumb is not None and thumb.is_file():
+        t_dest = folder / 'preview' / thumb.name
+        t_dest.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            thumb.rename(t_dest)
+            promoted_thumb = t_dest
+
+    shutil.rmtree(attempt_dir, ignore_errors=True)
+    return promoted_files, promoted_thumb
+
+
 async def _ytdlp_inproc(
     url: str,
     folder: Path,
@@ -428,9 +537,15 @@ async def _ytdlp_inproc(
     cancel_event: Optional[asyncio.Event] = None,
     impersonate: bool = False,
     yt_clients: Optional[list[str]] = None,
+    format_override: Optional[str] = None,
+    extract_timeout: float = 60.0,
+    download_timeout: float = 1500.0,
+    deadline: Optional[float] = None,
+    worker_futures: Optional[list[asyncio.Future]] = None,
 ) -> tuple[list[Path], Optional[Path], float, float]:
     """Warm in-process yt-dlp engine: 0 ms Python startup + parallel Range CDN download
-    for direct progressive & DASH streams + 8-fragment concurrency for HLS/DASH."""
+    for direct progressive & DASH streams + single-session HLS/DASH download (sequential
+    fragments on YouTube to avoid GoogleVideo burst-401, 8x concurrent elsewhere)."""
     import yt_dlp
 
     validate_url(url)
@@ -446,39 +561,90 @@ async def _ytdlp_inproc(
         shutil.copyfile(cookies, jar)
         jar.chmod(0o600)
 
-    def _build_opts(download_mode: bool) -> dict:
-        last_prog = [0.0]
+    attempt_cancel = threading.Event()
+    last_prog = [0.0]
 
-        def _consume_future(fut) -> None:
+    def _is_cancelled() -> bool:
+        return attempt_cancel.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _consume_future(fut) -> None:
+        with contextlib.suppress(Exception):
+            if not fut.cancelled():
+                fut.exception()
+
+    def _remaining_timeout(cap: float, stage: str) -> float:
+        if deadline is None:
+            return max(0.05, cap)
+        rem = deadline - loop.time()
+        if rem <= 0.0:
+            raise DownloadError(
+                'Загрузка заняла слишком много времени. Попробуйте ещё раз.',
+                reason='timeout', stage=stage,
+            )
+        return min(cap, rem)
+
+    def _schedule_close(h: Optional[_YdlHandle]) -> Optional[asyncio.Future]:
+        if h is None:
+            return None
+        if loop.is_closed():
+            h.close_if_idle()
+            return None
+        try:
+            cfut = loop.run_in_executor(None, h.close_if_idle)
+            cfut.add_done_callback(_consume_future)
+            if worker_futures is not None:
+                worker_futures.append(cfut)
+            return cfut
+        except RuntimeError:
+            h.close_if_idle()
+            return None
+
+    async def _close_idle_and_wait(h: Optional[_YdlHandle]) -> None:
+        cfut = _schedule_close(h)
+        if cfut is not None:
             with contextlib.suppress(Exception):
-                if not fut.cancelled():
-                    fut.exception()
+                await asyncio.shield(cfut)
 
-        def hook(d: dict) -> None:
-            if cancel_event is not None and cancel_event.is_set():
-                raise _YtdlpCancelled('cancelled')
-            if d.get('status') == 'downloading':
-                total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
-                done = d.get('downloaded_bytes') or 0
-                if total > MAX_BYTES or done > MAX_BYTES:
-                    raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.')
-                now = time.monotonic()
-                if now - last_prog[0] < 2.0:
-                    return
-                last_prog[0] = now
-                if sum(p.stat().st_size for p in folder.glob('*') if p.is_file()) > MAX_BYTES * 2:
-                    raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.')
-                spd = d.get('speed') or 0
-                if total > 0:
-                    pct = min(99.0, done * 100.0 / total)
-                    msg = f'Скачиваю {pct:.0f}%' + (f' ({spd / 1_048_576:.1f} МБ/с)' if spd else '')
-                else:
-                    msg = f'Скачиваю {done / 1_048_576:.1f} МБ'
-                if not loop.is_closed():
-                    with contextlib.suppress(RuntimeError):
-                        fut = asyncio.run_coroutine_threadsafe(progress(msg), loop)
-                        fut.add_done_callback(_consume_future)
+    def cancel_hook(d: dict) -> None:
+        if _is_cancelled():
+            raise _YtdlpCancelled('cancelled')
 
+    def progress_hook(d: dict) -> None:
+        if _is_cancelled():
+            raise _YtdlpCancelled('cancelled')
+        if d.get('status') == 'downloading':
+            exact_total = d.get('total_bytes') or 0
+            est_total = d.get('total_bytes_estimate') or 0
+            done = d.get('downloaded_bytes') or 0
+            frag_idx = d.get('fragment_index')
+            frag_cnt = d.get('fragment_count')
+            if exact_total > MAX_BYTES or done > MAX_BYTES:
+                raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.', reason='too_large', stage='download')
+            if est_total > MAX_BYTES and (not frag_cnt or (frag_idx or 0) >= 10):
+                if est_total > (MAX_BYTES * 1.25 if frag_cnt else MAX_BYTES):
+                    raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.', reason='too_large', stage='download')
+            now = time.monotonic()
+            if now - last_prog[0] < 2.0:
+                return
+            last_prog[0] = now
+            if sum(p.stat().st_size for p in folder.glob('*') if p.is_file()) > MAX_BYTES * 2:
+                raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.', reason='too_large', stage='download')
+            spd = d.get('speed') or 0
+            if frag_cnt and frag_idx is not None and frag_cnt > 1:
+                pct = min(99.0, frag_idx * 100.0 / frag_cnt)
+                msg = f'Скачиваю {pct:.0f}%' + (f' ({spd / 1_048_576:.1f} МБ/с)' if spd else '')
+            elif (exact_total or est_total) > 0:
+                total = exact_total or est_total
+                pct = min(99.0, done * 100.0 / total)
+                msg = f'Скачиваю {pct:.0f}%' + (f' ({spd / 1_048_576:.1f} МБ/с)' if spd else '')
+            else:
+                msg = f'Скачиваю {done / 1_048_576:.1f} МБ'
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    fut = asyncio.run_coroutine_threadsafe(progress(msg), loop)
+                    fut.add_done_callback(_consume_future)
+
+    def _build_opts() -> dict:
         opts: dict = {
             'ignoreconfig': True,
             'noplaylist': True,
@@ -488,23 +654,31 @@ async def _ytdlp_inproc(
             'noprogress': True,
             'retries': 3,
             'fragment_retries': 3,
+            'skip_unavailable_fragments': not is_yt,
             'socket_timeout': 20,
-            'concurrent_fragment_downloads': 8,
+            'concurrent_fragment_downloads': 1 if is_yt else 8,
             'max_filesize': MAX_BYTES,
             'max_downloads': 10,
             'proxy': proxy,
-            'js_runtimes': {'node': {}},
-            'format': 'bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1][ext=mp4]/b[ext=mp4]/bv*+ba/b',
+            'js_runtimes': {'node': {}, 'deno': {}},
+            'format': format_override or 'bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[vcodec^=avc1][ext=mp4]/b[ext=mp4]/bv*+ba/b',
             'merge_output_format': 'mp4',
             'outtmpl': str(folder / '%(title).100B [%(id)s].%(ext)s'),
-            'writeinfojson': download_mode,
-            'progress_hooks': [hook] if download_mode else [],
+            'writeinfojson': False,
+            'progress_hooks': [cancel_hook],
             'match_filter': yt_dlp.utils.match_filter_func('!is_live'),
         }
         if jar is not None:
             opts['cookiefile'] = str(jar)
-        elif is_yt and yt_clients:
-            opts['extractor_args'] = {'youtube': {'player_client': yt_clients}}
+        if is_yt:
+            yt_args: dict[str, list[str]] = {'fetch_pot': ['always']}
+            if yt_clients:
+                yt_args['player_client'] = yt_clients
+            ext_args: dict[str, dict[str, list[str]]] = {'youtube': yt_args}
+            pot_url = os.getenv('YT_POT_BASE_URL', '').strip()
+            if pot_url:
+                ext_args['youtubepot-bgutilhttp'] = {'base_url': [pot_url]}
+            opts['extractor_args'] = ext_args
         if impersonate:
             try:
                 from yt_dlp.networking.impersonate import ImpersonateTarget
@@ -513,186 +687,286 @@ async def _ytdlp_inproc(
                 pass
         return opts
 
-    # Stage 1: Fast in-process metadata & format selection (no subprocess!)
+    # Stage 1: Fast in-process metadata & format selection (keep YoutubeDL alive in a
+    # thread-safe _YdlHandle so Case C reuses cookies, User-Agent, PO-token cache, and HTTP pool).
     t_ext = time.monotonic()
+    stage1_timeout = _remaining_timeout(extract_timeout, 'extract')
+    extract_lock = threading.Lock()
+    extract_abandoned = [False]
+    extract_handle_ref: list[Optional[_YdlHandle]] = [None]
 
     def _do_extract():
-        with yt_dlp.YoutubeDL(_build_opts(download_mode=False)) as ydl:
-            return ydl.extract_info(url, download=False)
+        if _is_cancelled():
+            raise _YtdlpCancelled('cancelled')
+        inst = yt_dlp.YoutubeDL(_build_opts())
+        try:
+            res = inst.extract_info(url, download=False)
+        except BaseException:
+            _YdlHandle._close_ydl(inst)
+            raise
+        with extract_lock:
+            if extract_abandoned[0] or _is_cancelled():
+                should_close = True
+                h = None
+            else:
+                should_close = False
+                h = _YdlHandle(inst)
+                extract_handle_ref[0] = h
+        if should_close:
+            _YdlHandle._close_ydl(inst)
+            return None, None
+        return h, res
 
+    extract_fut = loop.run_in_executor(_YTDLP_POOL, _do_extract)
+    if worker_futures is not None:
+        worker_futures.append(extract_fut)
+    handle: Optional[_YdlHandle] = None
     try:
-        info = await asyncio.wait_for(loop.run_in_executor(_YTDLP_POOL, _do_extract), timeout=60)
+        handle, info = await asyncio.wait_for(asyncio.shield(extract_fut), timeout=stage1_timeout)
     except asyncio.TimeoutError:
-        raise DownloadError('Загрузка заняла слишком много времени. Попробуйте ещё раз.') from None
+        attempt_cancel.set()
+        with extract_lock:
+            extract_abandoned[0] = True
+            late_handle = extract_handle_ref[0]
+        _schedule_close(late_handle)
+        extract_fut.add_done_callback(_consume_future)
+        raise DownloadError(
+            'Загрузка заняла слишком много времени. Попробуйте ещё раз.',
+            reason='timeout', stage='extract',
+        ) from None
     except _YtdlpCancelled:
+        attempt_cancel.set()
         raise asyncio.CancelledError() from None
+    except asyncio.CancelledError:
+        attempt_cancel.set()
+        with extract_lock:
+            extract_abandoned[0] = True
+            late_handle = extract_handle_ref[0]
+        _schedule_close(late_handle)
+        extract_fut.add_done_callback(_consume_future)
+        raise
     except Exception as exc:
         raw = str(exc)
         if is_ig and any(k in raw.lower() for k in ('429', 'too many requests', 'rate-limit', 'please wait a few minutes')):
             trip_ig_direct_cooldown(180.0, reason='ytdlp 429')
         if cookies and _is_auth_failure(raw, is_twitter=is_tw):
             COOKIE_HEALTH.mark_bad(cookies)
-        raise DownloadError(friendly_error(raw)) from None
+        reason, msg = classify_error(raw)
+        raise DownloadError(msg, reason=reason, stage='extract') from None
     extract_s = time.monotonic() - t_ext
 
-    if not isinstance(info, dict):
-        raise DownloadError('Не получилось получить информацию о видео.')
-    if info.get('is_live'):
-        raise DownloadError('Прямые эфиры не поддерживаются.')
-    if cookies:
-        COOKIE_HEALTH.mark_good(cookies)
+    try:
+        if handle is None or not isinstance(info, dict):
+            raise DownloadError('Не получилось получить информацию о видео.', reason='generic', stage='extract')
+        if info.get('is_live'):
+            raise DownloadError('Прямые эфиры не поддерживаются.', reason='live', stage='extract')
+        if cookies:
+            COOKIE_HEALTH.mark_good(cookies)
 
-    # Check if we can use our 6-connection Parallel Range Downloader directly!
-    t_dl = time.monotonic()
-    is_single = info.get('_type') != 'playlist' and not info.get('entries')
-    req_fmts = info.get('requested_formats') or []
-    thumb_url = info.get('thumbnail') or ''
-    thumb_dest = folder / 'preview' / 'cdn_thumb.jpg'
+        # Check if we can use our 6-connection Parallel Range Downloader directly!
+        t_dl = time.monotonic()
+        is_single = info.get('_type') != 'playlist' and not info.get('entries')
+        req_fmts = info.get('requested_formats') or []
+        thumb_url = info.get('thumbnail') or ''
+        thumb_dest = folder / 'preview' / 'cdn_thumb.jpg'
 
-    # Case A: Single progressive HTTP(S) file -> 6-connection fast_dl!
-    if is_single and not req_fmts and _direct_http_format_ok(info):
-        f_headers = _strip_auth_headers(info.get('http_headers'))
-        ck = _ytdlp_cookie_header(info.get('cookies') or '', info['url'])
-        if ck:
-            f_headers['Cookie'] = ck
-        ext = '.' + (info.get('ext') or 'mp4').lstrip('.').lower()
-        out = folder / f'media{ext}'
-        _write_meta_json(folder, info)
-        thumb_task = (
-            asyncio.create_task(
-                fetch_thumbnail_fast(thumb_url, thumb_dest, pool=pool, headers=_strip_auth_headers(f_headers))
+        # Case A: Single progressive HTTP(S) file -> 6-connection fast_dl!
+        if is_single and not req_fmts and _direct_http_format_ok(info):
+            f_headers = _strip_auth_headers(info.get('http_headers'))
+            ck = _ytdlp_cookie_header(info.get('cookies') or '', info['url'])
+            if ck:
+                f_headers['Cookie'] = ck
+            ext = '.' + (info.get('ext') or 'mp4').lstrip('.').lower()
+            out = folder / f'media{ext}'
+            _write_meta_json(folder, info)
+            thumb_task = (
+                asyncio.create_task(
+                    fetch_thumbnail_fast(thumb_url, thumb_dest, pool=pool, headers=_strip_auth_headers(f_headers))
+                )
+                if thumb_url else None
             )
-            if thumb_url else None
-        )
-        try:
-            await download_url_fast(info['url'], out, pool=pool, headers=f_headers, progress=progress, concurrency=6)
-            thumb_path = None
-            if thumb_task is not None:
-                with contextlib.suppress(Exception):
-                    thumb_path = await asyncio.wait_for(thumb_task, timeout=3.0)
-            return [out], thumb_path, extract_s, time.monotonic() - t_dl
-        except OverflowError:
-            raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.') from None
-        except Exception as exc:
-            log.info('Direct fast_dl for yt-dlp progressive format failed (%s); falling back to yt-dlp downloader', exc)
-            out.unlink(missing_ok=True)
-            (folder / 'meta.info.json').unlink(missing_ok=True)
-        finally:
-            if thumb_task is not None and not thumb_task.done():
-                thumb_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await thumb_task
-
-    # Case B: Dual direct HTTP(S) DASH streams (video + audio) -> parallel fast_dl + 25ms mux!
-    if (
-        is_single and len(req_fmts) == 2
-        and all(_direct_http_format_ok(f) for f in req_fmts)
-        and sum(int(f.get('filesize') or f.get('filesize_approx') or 0) for f in req_fmts) <= MAX_BYTES
-    ):
-        vfmt, afmt = req_fmts[0], req_fmts[1]
-        v_hdr = _strip_auth_headers(vfmt.get('http_headers') or info.get('http_headers'))
-        a_hdr = _strip_auth_headers(afmt.get('http_headers') or info.get('http_headers'))
-        v_ck = _ytdlp_cookie_header(vfmt.get('cookies') or info.get('cookies') or '', vfmt['url'])
-        a_ck = _ytdlp_cookie_header(afmt.get('cookies') or info.get('cookies') or '', afmt['url'])
-        if v_ck:
-            v_hdr['Cookie'] = v_ck
-        if a_ck:
-            a_hdr['Cookie'] = a_ck
-        vtmp = folder / f'dash_v.{vfmt.get("ext") or "mp4"}'
-        atmp = folder / f'dash_a.{afmt.get("ext") or "m4a"}'
-        out = folder / 'media.mp4'
-        _write_meta_json(folder, info)
-        thumb_task = (
-            asyncio.create_task(
-                fetch_thumbnail_fast(thumb_url, thumb_dest, pool=pool, headers=_strip_auth_headers(v_hdr))
-            )
-            if thumb_url else None
-        )
-        try:
-            await _gather_cancel(
-                download_url_fast(vfmt['url'], vtmp, pool=pool, headers=v_hdr, progress=progress, concurrency=6),
-                download_url_fast(afmt['url'], atmp, pool=pool, headers=a_hdr, concurrency=4),
-            )
-            await _mux_av(vtmp, atmp, out, folder)
-            if out.stat().st_size > MAX_BYTES:
-                out.unlink(missing_ok=True)
-                raise OverflowError('FILE_TOO_LARGE')
-            thumb_path = None
-            if thumb_task is not None:
-                with contextlib.suppress(Exception):
-                    thumb_path = await asyncio.wait_for(thumb_task, timeout=3.0)
-            return [out], thumb_path, extract_s, time.monotonic() - t_dl
-        except OverflowError:
-            raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.') from None
-        except Exception as exc:
-            log.info('Direct fast_dl for yt-dlp DASH failed (%s); falling back to yt-dlp downloader', exc)
-            out.unlink(missing_ok=True)
-            (folder / 'meta.info.json').unlink(missing_ok=True)
-        finally:
-            vtmp.unlink(missing_ok=True)
-            atmp.unlink(missing_ok=True)
-            if thumb_task is not None and not thumb_task.done():
-                thumb_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await thumb_task
-
-    # Case C: HLS / fragmented / playlist -> warm in-process yt-dlp download (8 concurrent fragments!)
-    downloaded_files: list[Path] = []
-
-    def _do_download():
-        opts = _build_opts(download_mode=True)
-
-        def pp_hook(d: dict) -> None:
-            if cancel_event is not None and cancel_event.is_set():
-                raise _YtdlpCancelled('cancelled')
-            if d.get('status') == 'finished':
-                fp = d.get('info_dict', {}).get('filepath') or d.get('info_dict', {}).get('_filename')
-                if fp:
-                    p = Path(fp).resolve()
-                    if p.parent == folder.resolve() and p.is_file():
-                        downloaded_files.append(p)
-
-        opts['postprocessor_hooks'] = [pp_hook]
-        with yt_dlp.YoutubeDL(opts) as ydl:
             try:
-                res = ydl.process_ie_result(info, download=True)
-            except yt_dlp.utils.MaxDownloadsReached:
-                return
-            if isinstance(res, dict):
-                entries = res.get('entries') or [res]
-                for ent in entries:
-                    if not isinstance(ent, dict):
-                        continue
-                    for req in (ent.get('requested_downloads') or [ent]):
-                        fp = req.get('filepath') or req.get('_filename')
+                dl_budget = _remaining_timeout(download_timeout, 'download')
+                async with asyncio.timeout_at(loop.time() + dl_budget):
+                    await download_url_fast(info['url'], out, pool=pool, headers=f_headers, progress=progress, concurrency=6)
+                    thumb_path = None
+                    if thumb_task is not None:
+                        with contextlib.suppress(Exception):
+                            thumb_path = await asyncio.wait_for(thumb_task, timeout=3.0)
+                await _close_idle_and_wait(handle)
+                handle = None
+                return [out], thumb_path, extract_s, time.monotonic() - t_dl
+            except TimeoutError:
+                out.unlink(missing_ok=True)
+                (folder / 'meta.info.json').unlink(missing_ok=True)
+                raise DownloadError(
+                    'Загрузка заняла слишком много времени. Попробуйте ещё раз.',
+                    reason='timeout', stage='download',
+                ) from None
+            except OverflowError:
+                raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.', reason='too_large', stage='download') from None
+            except Exception as exc:
+                log.info('Direct fast_dl for yt-dlp progressive format failed (%s); falling back to yt-dlp downloader', exc)
+                out.unlink(missing_ok=True)
+                (folder / 'meta.info.json').unlink(missing_ok=True)
+            finally:
+                if thumb_task is not None and not thumb_task.done():
+                    thumb_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await thumb_task
+
+        # Case B: Dual direct HTTP(S) DASH streams (video + audio) -> parallel fast_dl + 25ms mux!
+        if (
+            is_single and len(req_fmts) == 2
+            and all(_direct_http_format_ok(f) for f in req_fmts)
+            and sum(int(f.get('filesize') or f.get('filesize_approx') or 0) for f in req_fmts) <= MAX_BYTES
+        ):
+            vfmt, afmt = req_fmts[0], req_fmts[1]
+            v_hdr = _strip_auth_headers(vfmt.get('http_headers') or info.get('http_headers'))
+            a_hdr = _strip_auth_headers(afmt.get('http_headers') or info.get('http_headers'))
+            v_ck = _ytdlp_cookie_header(vfmt.get('cookies') or info.get('cookies') or '', vfmt['url'])
+            a_ck = _ytdlp_cookie_header(afmt.get('cookies') or info.get('cookies') or '', afmt['url'])
+            if v_ck:
+                v_hdr['Cookie'] = v_ck
+            if a_ck:
+                a_hdr['Cookie'] = a_ck
+            vtmp = folder / f'dash_v.{vfmt.get("ext") or "mp4"}'
+            atmp = folder / f'dash_a.{afmt.get("ext") or "m4a"}'
+            out = folder / 'media.mp4'
+            _write_meta_json(folder, info)
+            thumb_task = (
+                asyncio.create_task(
+                    fetch_thumbnail_fast(thumb_url, thumb_dest, pool=pool, headers=_strip_auth_headers(v_hdr))
+                )
+                if thumb_url else None
+            )
+            try:
+                dl_budget = _remaining_timeout(download_timeout, 'download')
+                async with asyncio.timeout_at(loop.time() + dl_budget):
+                    await _gather_cancel(
+                        download_url_fast(vfmt['url'], vtmp, pool=pool, headers=v_hdr, progress=progress, concurrency=6),
+                        download_url_fast(afmt['url'], atmp, pool=pool, headers=a_hdr, concurrency=4),
+                    )
+                    await _mux_av(vtmp, atmp, out, folder)
+                    if out.stat().st_size > MAX_BYTES:
+                        out.unlink(missing_ok=True)
+                        raise OverflowError('FILE_TOO_LARGE')
+                    thumb_path = None
+                    if thumb_task is not None:
+                        with contextlib.suppress(Exception):
+                            thumb_path = await asyncio.wait_for(thumb_task, timeout=3.0)
+                await _close_idle_and_wait(handle)
+                handle = None
+                return [out], thumb_path, extract_s, time.monotonic() - t_dl
+            except TimeoutError:
+                out.unlink(missing_ok=True)
+                (folder / 'meta.info.json').unlink(missing_ok=True)
+                raise DownloadError(
+                    'Загрузка заняла слишком много времени. Попробуйте ещё раз.',
+                    reason='timeout', stage='download',
+                ) from None
+            except OverflowError:
+                raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.', reason='too_large', stage='download') from None
+            except Exception as exc:
+                log.info('Direct fast_dl for yt-dlp DASH failed (%s); falling back to yt-dlp downloader', exc)
+                out.unlink(missing_ok=True)
+                (folder / 'meta.info.json').unlink(missing_ok=True)
+            finally:
+                vtmp.unlink(missing_ok=True)
+                atmp.unlink(missing_ok=True)
+                if thumb_task is not None and not thumb_task.done():
+                    thumb_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await thumb_task
+
+        # Case C: HLS / fragmented / playlist -> warm single-session yt-dlp download!
+        downloaded_files: list[Path] = []
+        active_handle = handle
+        stage2_timeout = _remaining_timeout(download_timeout, 'download')
+
+        def _do_download():
+            if _is_cancelled():
+                active_handle.close_if_idle()
+                raise _YtdlpCancelled('cancelled')
+            dl_ydl = active_handle.acquire_for_download()
+            if dl_ydl is None:
+                raise _YtdlpCancelled('cancelled')
+            try:
+                def pp_hook(d: dict) -> None:
+                    if _is_cancelled():
+                        raise _YtdlpCancelled('cancelled')
+                    if d.get('status') == 'finished':
+                        fp = d.get('info_dict', {}).get('filepath') or d.get('info_dict', {}).get('_filename')
                         if fp:
                             p = Path(fp).resolve()
                             if p.parent == folder.resolve() and p.is_file():
                                 downloaded_files.append(p)
 
-    try:
-        await asyncio.wait_for(loop.run_in_executor(_YTDLP_POOL, _do_download), timeout=1500)
-    except asyncio.TimeoutError:
-        raise DownloadError('Загрузка заняла слишком много времени. Попробуйте ещё раз.') from None
-    except _YtdlpCancelled:
-        raise asyncio.CancelledError() from None
-    except DownloadError:
-        raise
-    except Exception as exc:
-        raise DownloadError(friendly_error(str(exc))) from None
+                dl_ydl.params['writeinfojson'] = True
+                dl_ydl.add_progress_hook(progress_hook)
+                dl_ydl.add_postprocessor_hook(pp_hook)
+                try:
+                    res = dl_ydl.process_ie_result(info, download=True)
+                except yt_dlp.utils.MaxDownloadsReached:
+                    return
+                if isinstance(res, dict):
+                    entries = res.get('entries') or [res]
+                    for ent in entries:
+                        if not isinstance(ent, dict):
+                            continue
+                        for req in (ent.get('requested_downloads') or [ent]):
+                            fp = req.get('filepath') or req.get('_filename')
+                            if fp:
+                                p = Path(fp).resolve()
+                                if p.parent == folder.resolve() and p.is_file():
+                                    downloaded_files.append(p)
+            finally:
+                active_handle.finish_download_and_close()
 
-    files = [p for p in dict.fromkeys(downloaded_files) if p.is_file()]
-    if not files:
-        files = sorted(
-            p for p in folder.iterdir()
-            if p.is_file() and p.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov', '.mp3', '.m4a', '.jpg', '.jpeg', '.png', '.webp')
-        )
-    if not files:
-        raise DownloadError('Не получилось скачать материал с этой площадки. Проверьте ссылку и попробуйте ещё раз.')
-    for p in files:
-        if p.stat().st_size > MAX_BYTES:
-            raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.')
-    return files, None, extract_s, time.monotonic() - t_dl
+        dl_fut = loop.run_in_executor(_YTDLP_POOL, _do_download)
+        if worker_futures is not None:
+            worker_futures.append(dl_fut)
+        try:
+            await asyncio.wait_for(asyncio.shield(dl_fut), timeout=stage2_timeout)
+        except asyncio.TimeoutError:
+            attempt_cancel.set()
+            dl_fut.add_done_callback(_consume_future)
+            raise DownloadError(
+                'Загрузка заняла слишком много времени. Попробуйте ещё раз.',
+                reason='timeout', stage='download',
+            ) from None
+        except _YtdlpCancelled:
+            attempt_cancel.set()
+            raise asyncio.CancelledError() from None
+        except asyncio.CancelledError:
+            attempt_cancel.set()
+            dl_fut.add_done_callback(_consume_future)
+            raise
+        except DownloadError:
+            raise
+        except Exception as exc:
+            reason, msg = classify_error(str(exc))
+            raise DownloadError(msg, reason=reason, stage='download') from None
+
+        files = [p for p in dict.fromkeys(downloaded_files) if p.is_file()]
+        if not files:
+            files = sorted(
+                p for p in folder.iterdir()
+                if p.is_file() and p.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov', '.mp3', '.m4a', '.jpg', '.jpeg', '.png', '.webp')
+            )
+        if not files:
+            raise DownloadError(
+                'Не получилось скачать материал с этой площадки. Проверьте ссылку и попробуйте ещё раз.',
+                reason='generic', stage='download',
+            )
+        for p in files:
+            if p.stat().st_size > MAX_BYTES:
+                raise DownloadError('Файл слишком большой. Максимум 1,95 ГБ.', reason='too_large', stage='download')
+        return files, None, extract_s, time.monotonic() - t_dl
+    finally:
+        # Closes YoutubeDL on a background thread if idle (early error or cancellation
+        # before _do_download acquired it). Safe no-op if already closed or owned by _do_download.
+        _schedule_close(handle)
 
 
 async def download(url, folder, proxy, progress, cookies=None, *, pool: Optional[HttpPool] = None,
@@ -1162,35 +1436,67 @@ async def fetch_media_turbo(
         if is_tw and not tw_cookie_allowed:
             healthy_cookies = None
         # YouTube on datacenter IP: try anonymous web_embedded first (bypasses datacenter bot-check
-        # and delivers up to 1080p avc1 HLS), cascading to healthy cookies / android_vr if embedding
-        # is disabled or age-gated. All other sites try anonymous first, then cookies.
+        # and delivers up to 1080p original-audio avc1 HLS using sequential fragments + bgutil PO
+        # tokens + single YoutubeDL session), with a strict progressive-HTTP safety net on download
+        # failure, plus healthy cookies, default clients, and android_vr fallbacks. Every attempt
+        # runs in a sibling temp directory (outside `folder` on the same filesystem) with a shared
+        # deadline so neither job cleanup nor retries can race with timed-out background workers.
         if is_yt:
-            yt_plan: list[tuple[Optional[Path], Optional[list[str]], str]] = [
-                (None, ['web_embedded'], 'ytdlp_web_embedded'),
+            yt_plan: list[tuple[Optional[Path], Optional[list[str]], Optional[str], str]] = [
+                (None, ['web_embedded'], None, 'ytdlp_web_embedded'),
+                (None, ['web_embedded'], _YT_PROG_FORMAT, 'ytdlp_web_embedded_prog'),
             ]
             if healthy_cookies is not None:
-                yt_plan.append((healthy_cookies, None, 'ytdlp_inproc'))
-            yt_plan.append((None, None, 'ytdlp_inproc'))
-            yt_plan.append((None, ['android_vr'], 'ytdlp_android_vr'))
-            last_err: Optional[DownloadError] = None
-            for idx, (jar, clients, eng_name) in enumerate(yt_plan):
+                yt_plan.append((healthy_cookies, None, None, 'ytdlp_inproc'))
+            yt_plan.append((None, None, None, 'ytdlp_inproc'))
+            yt_plan.append((None, ['android_vr'], None, 'ytdlp_android_vr'))
+
+            loop = asyncio.get_running_loop()
+            yt_deadline = loop.time() + 1800.0
+            best_err: Optional[DownloadError] = None
+            allow_web_embedded_prog = False
+            for idx, (jar, clients, fmt_override, eng_name) in enumerate(yt_plan):
+                if eng_name == 'ytdlp_web_embedded_prog' and not allow_web_embedded_prog:
+                    continue
+                if yt_deadline - loop.time() <= 5.0:
+                    break
+                attempt_dir = Path(tempfile.mkdtemp(prefix=f'yt_{folder.name}_{idx}_', dir=folder.parent))
+                attempt_futs: list[asyncio.Future] = []
                 try:
                     files, thumb, ext_s, dl_s = await _ytdlp_inproc(
-                        work_url, folder, proxy, active_pool, progress, jar,
+                        work_url, attempt_dir, proxy, active_pool, progress, jar,
                         cancel_event=cancel_event, yt_clients=clients,
+                        format_override=fmt_override,
+                        extract_timeout=60.0,
+                        download_timeout=1500.0,
+                        deadline=yt_deadline,
+                        worker_futures=attempt_futs,
                     )
+                    promoted_files, promoted_thumb = _promote_attempt_outputs(attempt_dir, folder, files, thumb)
                     return FetchResult(
-                        files=files, engine=eng_name, private=bool(jar), resolved_url=work_url,
-                        extract_s=ext_s, download_s=dl_s, thumb_path=thumb,
+                        files=promoted_files, engine=eng_name, private=bool(jar), resolved_url=work_url,
+                        extract_s=ext_s, download_s=dl_s, thumb_path=promoted_thumb,
                     )
                 except DownloadError as exc:
-                    last_err = exc
-                    msg = str(exc).lower()
-                    if any(k in msg for k in ('большой', 'эфир', 'много запросов', 'удалена', 'не найдена')):
+                    _schedule_dir_cleanup(attempt_dir, attempt_futs)
+                    if exc.reason in ('too_large', 'live', 'deleted', 'suspended', 'rate_limit'):
                         raise
-                    if idx < len(yt_plan) - 1:
+                    if eng_name == 'ytdlp_web_embedded' and exc.stage == 'download' and exc.reason != 'auth':
+                        allow_web_embedded_prog = True
+                    if best_err is None or best_err.reason == 'generic':
+                        best_err = exc
+                    elif exc.reason == 'unavailable' and exc.stage == 'extract' and best_err.reason == 'auth':
+                        best_err = exc
+                    has_next = any(
+                        not (next_eng == 'ytdlp_web_embedded_prog' and not allow_web_embedded_prog)
+                        for *_, next_eng in yt_plan[idx + 1:]
+                    )
+                    if has_next and (yt_deadline - loop.time()) > 5.0:
                         await progress('Пробую другим способом…')
-            raise last_err or DownloadError('Не получилось скачать видео с YouTube. Попробуйте позже.')
+                except BaseException:
+                    _schedule_dir_cleanup(attempt_dir, attempt_futs)
+                    raise
+            raise best_err or DownloadError('Не получилось скачать видео с YouTube. Попробуйте позже.')
 
         if healthy_cookies is not None:
             cookie_plan: list[Optional[Path]] = [None, healthy_cookies]
